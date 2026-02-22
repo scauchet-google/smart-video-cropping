@@ -1,5 +1,5 @@
-from pydantic import BaseModel, Field
-from typing import List, Dict, Optional
+from pydantic import BaseModel
+
 
 class BoundingBox(BaseModel):
     time_offset: float
@@ -8,43 +8,50 @@ class BoundingBox(BaseModel):
     x_max: float
     y_max: float
 
+
 class Track(BaseModel):
     track_id: int
     confidence: float
-    frames: List[BoundingBox]
+    frames: list[BoundingBox]
+
 
 class Shot(BaseModel):
     shot_id: str
     start_time: float
     end_time: float
-    keyframe_url: str # GCS URL for the Set-of-Marks image
-    selected_track_id: Optional[int] = None # Populated by Module B (Gemini)
-    available_tracks: List[Track]
+    keyframe_url: str  # GCS URL for the Set-of-Marks image
+    selected_track_id: int | None = None  # Populated by Module B (Gemini)
+    available_tracks: list[Track]
+
 
 class JobMetadata(BaseModel):
     job_id: str
     video_url: str = ""
     video_width: int
     video_height: int
-    shots: List[Shot]
+    shots: list[Shot]
+
 
 class SegmentInstruction(BaseModel):
     segment_index: int
     start_time: float
     end_time: float
-    ffmpeg_crop_expression: str # e.g., "crop=w=608:h=1080:x='if(...)'"
+    ffmpeg_crop_expression: str  # e.g., "crop=w=608:h=1080:x='if(...)'"
+
 
 class RenderManifest(BaseModel):
     job_id: str
     source_video_gs_url: str
-    segments: List[SegmentInstruction]
+    segments: list[SegmentInstruction]
+
 
 class JobCreateRequest(BaseModel):
     source_gs_url: str
-    aggressiveness: float = 1.0 # default aggressiveness factor
-    priority_target: str = "speaker" # or "action"
+    aggressiveness: float = 1.0  # default aggressiveness factor
+    priority_target: str = "speaker"  # or "action"
+
 
 class JobStatusResponse(BaseModel):
     job_id: str
-    status: str # "Pending", "Analyzing", "AwaitingAudit", "Rendering", "Completed"
-    result_url: Optional[str] = None
+    status: str  # "Pending", "Analyzing", "AwaitingAudit", "Rendering", "Completed"
+    result_url: str | None = None

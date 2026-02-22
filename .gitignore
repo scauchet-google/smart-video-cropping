@@ -23,3 +23,7 @@ backend/output*.mp4
 frontend/.env
 frontend/node_modules/
 frontend/dist/
+
+#PR Samples
+backend/.PR.md
+frontend/.PR.md
