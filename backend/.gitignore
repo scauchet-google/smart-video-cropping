@@ -71,7 +71,7 @@ dmypy.json
 
 # uv lockfiles and uv caches
 # optionally exclude uv.lock if you don't want to commit the lockfile
-# uv.lock 
+# uv.lock
 
 # Media / Generated local outputs
 output*.mp4

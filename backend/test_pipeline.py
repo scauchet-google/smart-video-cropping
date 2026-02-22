@@ -1,5 +1,7 @@
 import asyncio
+
 from app.services.module_a_eyes import ModuleA_Eyes
+
 
 async def test():
     eyes = ModuleA_Eyes(target_type="speaker")
@@ -10,6 +12,7 @@ async def test():
         print(f"Shots: {len(shots_data)}")
     except Exception as e:
         print(f"Error in Module A: {e}")
+
 
 if __name__ == "__main__":
     asyncio.run(test())
