@@ -1,6 +1,6 @@
-import { cn } from "@/lib/utils";
 import { LayoutDashboard, MonitorPlay, PlusCircle } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
+import { cn } from "@/lib/utils";
 
 export function Sidebar() {
 	const location = useLocation();

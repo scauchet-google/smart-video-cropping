@@ -1,9 +1,9 @@
+import { Route, Routes } from "react-router-dom";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { AuditDashboard } from "@/pages/AuditDashboard";
 import { JobStatus } from "@/pages/JobStatus";
 import { NewJob } from "@/pages/NewJob";
 import { ResultComparison } from "@/pages/ResultComparison";
-import { Route, Routes } from "react-router-dom";
 
 function App() {
 	return (

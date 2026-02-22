@@ -1,6 +1,6 @@
+import { CheckCircle2, CircleDashed, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { JobStatus } from "@/store/useJobStore";
-import { CheckCircle2, CircleDashed, Loader2 } from "lucide-react";
 
 const PIPELINE_STEPS = [
 	{

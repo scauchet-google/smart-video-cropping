@@ -1,7 +1,7 @@
-import { UploadDropzone } from "@/components/UploadDropzone";
 import { ArrowRight, Settings2 } from "lucide-react";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { UploadDropzone } from "@/components/UploadDropzone";
 
 export function NewJob() {
 	const [selectedFile, setSelectedFile] = useState<File | null>(null);

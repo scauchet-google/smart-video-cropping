@@ -1,8 +1,8 @@
-import { PipelineStepper } from "@/components/PipelineStepper";
-import { useJobStore } from "@/store/useJobStore";
 import { Activity, ArrowRight, Terminal } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { PipelineStepper } from "@/components/PipelineStepper";
+import { useJobStore } from "@/store/useJobStore";
 
 export function JobStatus() {
 	const { jobId } = useParams<{ jobId: string }>();

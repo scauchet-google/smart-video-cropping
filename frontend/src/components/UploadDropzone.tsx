@@ -1,6 +1,6 @@
-import { cn } from "@/lib/utils";
 import { FileVideo, UploadCloud } from "lucide-react";
 import { useCallback, useState } from "react";
+import { cn } from "@/lib/utils";
 
 export function UploadDropzone({
 	onFileSelect,
