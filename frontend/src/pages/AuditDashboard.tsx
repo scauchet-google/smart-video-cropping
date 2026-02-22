@@ -1,4 +1,10 @@
-import { Check, CheckCircle2, PenTool, PlayCircle } from "lucide-react";
+import {
+	Check,
+	CheckCircle2,
+	PenTool,
+	PlayCircle,
+	Loader2,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
@@ -38,6 +44,7 @@ export function AuditDashboard() {
 	const [activeShotIndex, setActiveShotIndex] = useState(0);
 	const [currentTime, setCurrentTime] = useState(0);
 	const [isAutoPlay, setIsAutoPlay] = useState(true);
+	const [isApproving, setIsApproving] = useState(false);
 	const videoRef = useRef<HTMLVideoElement>(null);
 
 	useEffect(() => {
@@ -69,6 +76,7 @@ export function AuditDashboard() {
 
 	const handleApprove = async () => {
 		try {
+			setIsApproving(true);
 			await fetch(`http://localhost:8000/api/v1/jobs/${jobId}/metadata`, {
 				method: "PUT",
 				headers: { "Content-Type": "application/json" },
@@ -81,6 +89,7 @@ export function AuditDashboard() {
 			navigate(`/job/${jobId}`);
 		} catch (e) {
 			console.error(e);
+			setIsApproving(false);
 		}
 	};
 
@@ -105,9 +114,18 @@ export function AuditDashboard() {
 
 				<button
 					onClick={handleApprove}
-					className="flex items-center gap-2 px-6 py-2.5 rounded-lg font-semibold text-white bg-emerald-600 hover:bg-emerald-500 transition-all shadow-lg shadow-emerald-500/25"
+					disabled={isApproving}
+					className="flex items-center gap-2 px-6 py-2.5 rounded-lg font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-emerald-500/25"
 				>
-					<CheckCircle2 className="w-4 h-4" /> Approve & Render
+					{isApproving ? (
+						<>
+							<Loader2 className="w-4 h-4 animate-spin" /> Approving...
+						</>
+					) : (
+						<>
+							<CheckCircle2 className="w-4 h-4" /> Approve & Render
+						</>
+					)}
 				</button>
 			</div>
 

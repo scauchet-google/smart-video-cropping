@@ -64,11 +64,23 @@ class ConnectionManager:
             self.active_connections[job_id] = []
         self.active_connections[job_id].append(websocket)
 
+        if job_id in jobs_db:
+            for msg in jobs_db[job_id].get("messages", []):
+                try:
+                    await websocket.send_json(msg)
+                except Exception:
+                    pass
+
     def disconnect(self, websocket: WebSocket, job_id: str):
         if job_id in self.active_connections:
             self.active_connections[job_id].remove(websocket)
 
     async def send_message(self, message: dict, job_id: str):
+        if job_id in jobs_db:
+            if "messages" not in jobs_db[job_id]:
+                jobs_db[job_id]["messages"] = []
+            jobs_db[job_id]["messages"].append(message)
+
         if job_id in self.active_connections:
             for connection in self.active_connections[job_id]:
                 try:
@@ -81,21 +93,38 @@ manager = ConnectionManager()
 
 
 async def get_video_dimensions(source_url: str):
+    token = None
     if source_url.startswith("gs://"):
         source_url = source_url.replace("gs://", "https://storage.googleapis.com/")
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request
+
+            credentials, _ = google.auth.default()
+            credentials.refresh(Request())
+            token = credentials.token
+        except Exception as e:
+            logging.warning(f"Failed to fetch GCP token for ffprobe: {e}")
 
     cmd = [
         "ffprobe",
         "-v",
         "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height",
-        "-of",
-        "csv=s=x:p=0",
-        source_url,
     ]
+    if token:
+        cmd.extend(["-headers", f"Authorization: Bearer {token}"])
+
+    cmd.extend(
+        [
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+            source_url,
+        ]
+    )
     process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     stdout, stderr = await process.communicate()
 
@@ -210,9 +239,9 @@ async def run_phase_1(job_id: str, gcs_uri: str, target_type: str):
 
                 public_video_url = blob.generate_signed_url(version="v4", expiration=timedelta(hours=4), method="GET")
             else:
-                public_video_url = source_url.replace("gs://", "https://storage.googleapis.com/")
+                public_video_url = f"http://localhost:8000/api/v1/jobs/{job_id}/source_video"
         except Exception:
-            public_video_url = source_url.replace("gs://", "https://storage.googleapis.com/")
+            public_video_url = f"http://localhost:8000/api/v1/jobs/{job_id}/source_video"
 
     # Fetch real video dimensions dynamically via ffprobe
     try:
@@ -361,14 +390,23 @@ async def run_phase_2(job_id: str):
         hands = ModuleD_Hands()
         source_url = jobs_db[job_id]["source_url"]
 
-        # Convert gs:// to https://storage.googleapis.com/ so ffmpeg can stream it directly
+        token = None
         if source_url.startswith("gs://"):
             source_url = source_url.replace("gs://", "https://storage.googleapis.com/")
+            try:
+                import google.auth
+                from google.auth.transport.requests import Request
+
+                credentials, _ = google.auth.default()
+                credentials.refresh(Request())
+                token = credentials.token
+            except Exception as e:
+                logging.warning(f"Failed to fetch GCP token for ffmpeg: {e}")
 
         output_prefix = f"./output_{job_id}.mp4"
 
         # Render the video locally
-        local_result_path = await hands.render_video(source_url, crop_expr, output_prefix)
+        local_result_path = await hands.render_video(source_url, crop_expr, output_prefix, token=token)
 
         # Upload the rendered output to GCS
         await manager.send_message(
@@ -435,6 +473,70 @@ async def run_phase_2(job_id: str):
 # --- API ENDPOINTS ---
 from fastapi import Request
 from fastapi.responses import StreamingResponse
+
+
+@app.get("/api/v1/jobs/{job_id}/source_video")
+async def stream_source_video(job_id: str, request: Request):
+    """
+    Reverse proxies the source video from GCS directly to the client.
+    """
+    if job_id not in jobs_db:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    source_url = jobs_db[job_id]["source_url"]
+    if not source_url.startswith("gs://"):
+        raise HTTPException(status_code=400, detail="Source is not a GCS URI")
+
+    parts = source_url.replace("gs://", "").split("/", 1)
+    if len(parts) != 2:
+        raise HTTPException(status_code=400, detail="Invalid GCS URI")
+
+    bucket_name = parts[0]
+    blob_name = parts[1]
+
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(bucket_name)
+    blob = bucket.blob(blob_name)
+
+    if not blob.exists():
+        raise HTTPException(status_code=404, detail="Source Video not found")
+
+    blob.reload()
+    file_size = blob.size
+
+    range_header = request.headers.get("Range", 0)
+
+    if range_header:
+        start, end = str(range_header).replace("bytes=", "").split("-")
+        start = int(start)
+        end = int(end) if end else file_size - 1
+        length = end - start + 1
+
+        def iterfile():
+            chunk = blob.download_as_bytes(start=start, end=end)
+            yield chunk
+
+        headers = {
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(length),
+            "Content-Type": "video/mp4",
+        }
+        return StreamingResponse(iterfile(), status_code=206, headers=headers)
+    else:
+
+        def iterfile():
+            chunk_size = 1024 * 1024  # 1MB chunks
+            with blob.open("rb") as f:
+                while chunk := f.read(chunk_size):
+                    yield chunk
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Content-Type": "video/mp4",
+        }
+        return StreamingResponse(iterfile(), status_code=200, headers=headers)
 
 
 @app.get("/api/v1/jobs/{job_id}/video")

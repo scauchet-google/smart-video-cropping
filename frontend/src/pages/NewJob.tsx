@@ -1,25 +1,74 @@
-import { ArrowRight, Settings2 } from "lucide-react";
+import { ArrowRight, PlaySquare, Settings2, Loader2 } from "lucide-react";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { UploadDropzone } from "@/components/UploadDropzone";
 
+const DEMO_VIDEOS = [
+	{
+		title: "For Bigger Escapes",
+		url: "gs://fsa-smart-crop/sample/ForBiggerEscapes.mp4",
+		duration: "15s",
+	},
+	{
+		title: "For Bigger Fun",
+		url: "gs://fsa-smart-crop/sample/ForBiggerFun.mp4",
+		duration: "60s",
+	},
+	{
+		title: "For Bigger Joyrides",
+		url: "gs://fsa-smart-crop/sample/ForBiggerJoyrides.mp4",
+		duration: "15s",
+	},
+	{
+		title: "For Bigger Meltdowns",
+		url: "gs://fsa-smart-crop/sample/ForBiggerMeltdowns.mp4",
+		duration: "15s",
+	},
+	{
+		title: "For Bigger Blazes",
+		url: "gs://fsa-smart-crop/sample/ForBiggerBlazes.mp4",
+		duration: "15s",
+	},
+	{
+		title: "Big Buck Bunny",
+		url: "gs://fsa-smart-crop/sample/BigBuckBunny.mp4",
+		duration: "9m 56s",
+	},
+	{
+		title: "Tears of Steel",
+		url: "gs://fsa-smart-crop/sample/TearsOfSteel.mp4",
+		duration: "12m 14s",
+	},
+	{
+		title: "Elephants Dream",
+		url: "gs://fsa-smart-crop/sample/ElephantsDream.mp4",
+		duration: "10m 54s",
+	},
+	{
+		title: "Sintel",
+		url: "gs://fsa-smart-crop/sample/Sintel.mp4",
+		duration: "14m 48s",
+	},
+];
+
 export function NewJob() {
 	const [selectedFile, setSelectedFile] = useState<File | null>(null);
+	const [selectedDemoUrl, setSelectedDemoUrl] = useState<string | null>(null);
 	const [aggressiveness, setAggressiveness] = useState(1.0);
+	const [isSubmitting, setIsSubmitting] = useState(false);
 	const navigate = useNavigate();
 
 	const handleUpload = async () => {
-		if (!selectedFile) return;
+		if (!selectedFile && !selectedDemoUrl) return;
+		setIsSubmitting(true);
 
-		// For local testing architecture, we pass the local absolute path if possible,
-		// or a local relative path if the backend runs in the same workspace.
-		// In a real browser this would upload to GCS, then pass the gs:// URI.
-		// For this test, we'll assume the python path is relative to the backend.
+		// Depending on selection, use the demo GS URL outright,
+		// or default to a mock url if local file is uploaded for now.
+		const gsUrl =
+			selectedDemoUrl || "gs://cloud-samples-data/video/googlework_short.mp4";
 
-		// We will send a mock GCS URL that our real Module A & D could ideally read,
-		// or for now, we'll tell the user to use a valid public video URL.
 		const payload = {
-			source_gs_url: "gs://cloud-samples-data/video/googlework_short.mp4", // Example public video with people
+			source_gs_url: gsUrl,
 			aggressiveness: aggressiveness,
 			priority_target: "speaker",
 		};
@@ -38,8 +87,12 @@ export function NewJob() {
 		} catch (error) {
 			console.error("Failed to start job:", error);
 			alert("Backend is not running at localhost:8000!");
+		} finally {
+			setIsSubmitting(false);
 		}
 	};
+
+	const hasSelection = selectedFile !== null || selectedDemoUrl !== null;
 
 	return (
 		<div className="max-w-4xl mx-auto py-4 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -54,7 +107,50 @@ export function NewJob() {
 
 			<div className="grid gap-8 grid-cols-1 lg:grid-cols-3">
 				<div className="lg:col-span-2 space-y-6">
-					<UploadDropzone onFileSelect={setSelectedFile} />
+					{/* Demo Videos Selection */}
+					<div className="bg-[#111] border border-white/5 rounded-xl p-6">
+						<div className="flex items-center gap-2 mb-4">
+							<PlaySquare className="w-5 h-5 text-indigo-400" />
+							<h2 className="text-lg font-medium text-white">
+								Select a Demo Video
+							</h2>
+						</div>
+						<div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+							{DEMO_VIDEOS.map((video) => (
+								<button
+									key={video.url}
+									onClick={() => {
+										setSelectedDemoUrl(video.url);
+										setSelectedFile(null); // Clear file selection
+									}}
+									className={`px-3 py-3 rounded-lg text-sm text-left transition-all border ${
+										selectedDemoUrl === video.url
+											? "bg-indigo-500/20 border-indigo-500/50 text-white"
+											: "bg-white/5 border-transparent text-zinc-400 hover:bg-white/10 hover:text-white"
+									}`}
+								>
+									<p className="font-medium truncate">{video.title}</p>
+									<p className="text-xs opacity-60 mt-1">{video.duration}</p>
+								</button>
+							))}
+						</div>
+					</div>
+
+					{/* File Upload OR Separator */}
+					<div className="flex items-center gap-4 py-2">
+						<div className="h-px bg-white/5 flex-1"></div>
+						<span className="text-xs font-medium text-zinc-500 uppercase tracking-wider">
+							OR UPLOAD
+						</span>
+						<div className="h-px bg-white/5 flex-1"></div>
+					</div>
+
+					<UploadDropzone
+						onFileSelect={(file) => {
+							setSelectedFile(file);
+							setSelectedDemoUrl(null); // Clear demo selection
+						}}
+					/>
 
 					{selectedFile && (
 						<div className="bg-[#111] border border-white/5 rounded-xl p-4 flex items-center justify-between animate-in slide-in-from-top-4 fade-in">
@@ -128,12 +224,21 @@ export function NewJob() {
 					</div>
 
 					<button
-						disabled={!selectedFile}
+						disabled={!hasSelection || isSubmitting}
 						onClick={handleUpload}
 						className="w-full flex items-center justify-center gap-2 px-6 py-4 rounded-xl font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-[0_0_20px_-5px_rgba(99,102,241,0.4)] disabled:shadow-none bg-gradient-to-r from-indigo-600 to-purple-600"
 					>
-						Ingest & Process
-						<ArrowRight className="w-5 h-5" />
+						{isSubmitting ? (
+							<>
+								Submitting...
+								<Loader2 className="w-5 h-5 animate-spin" />
+							</>
+						) : (
+							<>
+								Ingest & Process
+								<ArrowRight className="w-5 h-5" />
+							</>
+						)}
 					</button>
 				</div>
 			</div>

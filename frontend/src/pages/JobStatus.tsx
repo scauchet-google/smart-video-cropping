@@ -13,17 +13,6 @@ export function JobStatus() {
 
 	useEffect(() => {
 		if (jobId) {
-			// Mock the API call to create the job, since we only did WS in NewJob
-			fetch("http://localhost:8000/api/v1/jobs", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					source_gs_url: "gs://fsa-smart-crop-raw-input/mock_video.mp4",
-					aggressiveness: 1.0,
-					priority_target: "speaker",
-				}),
-			}).catch(console.error);
-
 			connectToJob(jobId);
 		}
 		return () => disconnect();

@@ -12,7 +12,7 @@ class ModuleD_Hands:
     Uses local FFmpeg via Python subprocess for the Local Execution Architecture.
     """
 
-    async def render_video(self, source_url: str, crop_expression: str, output_path: str):
+    async def render_video(self, source_url: str, crop_expression: str, output_path: str, token: str = None):
         """
         Executes FFmpeg locally using the derived mathematical crop expression.
         """
@@ -27,18 +27,26 @@ class ModuleD_Hands:
             command = [
                 "ffmpeg",
                 "-y",  # Overwrite output if exists
-                "-i",
-                source_url,
-                "-filter_script:v",
-                filter_file,
-                "-c:v",
-                "libx264",  # Ensure browser compatibility
-                "-pix_fmt",
-                "yuv420p",  # Essential for HTML5 <video> tag playback
-                "-c:a",
-                "copy",  # Copy audio stream without re-encoding
-                output_path,
             ]
+
+            if token:
+                command.extend(["-headers", f"Authorization: Bearer {token}"])
+
+            command.extend(
+                [
+                    "-i",
+                    source_url,
+                    "-filter_script:v",
+                    filter_file,
+                    "-c:v",
+                    "libx264",  # Ensure browser compatibility
+                    "-pix_fmt",
+                    "yuv420p",  # Essential for HTML5 <video> tag playback
+                    "-c:a",
+                    "copy",  # Copy audio stream without re-encoding
+                    output_path,
+                ]
+            )
 
             logger.info(f"Module D: Executing command: {' '.join(command)}")
 
