@@ -1,0 +1,25 @@
+# General OS Files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# General Editors/IDE
+.idea/
+.vscode/
+*.swp
+*~
+
+# Exclude backend environment
+backend/.env
+backend/.venv
+backend/__pycache__/
+backend/output*.mp4
+
+# Exclude frontend environment
+frontend/.env
+frontend/node_modules/
+frontend/dist/
