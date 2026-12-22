@@ -1,4 +1,4 @@
-"""Control Plane service adapters (GCS signing, demo catalog, Cloud Workflows)."""
+"""Control Plane service adapters (GCS signing, local runtime, demo catalog, Cloud Workflows)."""
 
 from app.services.demo_catalog import list_demos, resolve_demo
 from app.services.gcs_signer import (
@@ -9,6 +9,7 @@ from app.services.gcs_signer import (
     SignedUploadSession,
     validate_container_header,
 )
+from app.services.local_runtime import LocalDiskStorageService, LocalSubprocessOrchestrator
 from app.services.orchestrator import (
     CloudWorkflowsOrchestrator,
     InMemoryRecordingOrchestrator,
@@ -21,6 +22,8 @@ __all__ = [
     "InMemoryRecordingOrchestrator",
     "InMemoryStorageService",
     "JobOrchestrator",
+    "LocalDiskStorageService",
+    "LocalSubprocessOrchestrator",
     "MediaStorageService",
     "SignedDownloadLink",
     "SignedUploadSession",

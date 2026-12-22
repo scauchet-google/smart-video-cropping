@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import tempfile
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +22,7 @@ from app.models.contracts import (
     TargetAspect,
     TrackRegistry,
 )
+from worker import db_reporter
 from worker.map_reduce import (
     ChunkManifest,
     build_chunk_manifest,
@@ -81,6 +84,13 @@ def _parse_gcs_uri(gcs_uri: str) -> tuple[str, str]:
     return bucket_name, blob_name
 
 
+def _resolve_local_root_path(local_root: Path, object_path: str) -> Path:
+    parts = [p for p in object_path.strip("/").split("/") if p]
+    if not parts:
+        raise ValueError(f"Invalid object_path: {object_path!r}")
+    return safe_resolve_path(local_root, *parts)
+
+
 def _validate_local_input(path_str: str) -> Path:
     path = Path(path_str).expanduser().resolve()
     if not path.is_file():
@@ -92,10 +102,17 @@ def _stage_input_video(
     input_spec: str,
     scratch_dir: Path,
     settings: Settings,
+    *,
+    local_root: Path | None = None,
     storage_client: storage.Client | None = None,
 ) -> Path:
     if input_spec.startswith("gs://"):
         bucket_name, blob_name = _parse_gcs_uri(input_spec)
+        if local_root is not None:
+            resolved = _resolve_local_root_path(local_root, blob_name)
+            if not resolved.is_file():
+                raise FileNotFoundError(f"Local staged input not found: {resolved}")
+            return resolved
         suffix = Path(blob_name).suffix or ".mp4"
         dest = safe_resolve_path(scratch_dir, f"source{suffix}")
         client = storage_client or storage.Client(project=settings.gcp_project)
@@ -126,11 +143,15 @@ def _download_json_if_gcs(
     scratch_dir: Path,
     filename: str,
     settings: Settings,
+    *,
+    local_root: Path | None = None,
     storage_client: storage.Client | None = None,
 ) -> Path:
     raw = str(spec)
     if raw.startswith("gs://"):
         bucket_name, blob_name = _parse_gcs_uri(raw)
+        if local_root is not None:
+            return _resolve_local_root_path(local_root, blob_name)
         dest = safe_resolve_path(scratch_dir, filename)
         client = storage_client or storage.Client(project=settings.gcp_project)
         client.bucket(bucket_name).blob(blob_name).download_to_filename(str(dest))
@@ -138,11 +159,19 @@ def _download_json_if_gcs(
     return Path(raw).resolve()
 
 
-def _artifact_root(work_dir: Path, job_id: str) -> Path:
+def _artifact_root(work_dir: Path, job_id: str, local_root: Path | None = None) -> Path:
     safe_job = sanitize_identifier(job_id, "job_id")
-    root = safe_resolve_path(work_dir, "artifacts", safe_job)
+    base = local_root.resolve() if local_root is not None else work_dir
+    root = safe_resolve_path(base, "artifacts", safe_job)
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _write_json_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
@@ -164,8 +193,9 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
         logger.info("Stage 0: probing and segmenting %s", input_path.name)
         manifest = run_stage0(input_path, output_dir=work_dir)
         manifest = manifest.model_copy(update={"job_id": job_id})
-        safe_resolve_path(work_dir, "media_manifest.json").write_text(
-            manifest.model_dump_json(indent=2), encoding="utf-8"
+        _write_json_atomic(
+            safe_resolve_path(work_dir, "media_manifest.json"),
+            manifest.model_dump_json(indent=2),
         )
 
         logger.info(
@@ -183,17 +213,20 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
             fps=args.video_fps,
             skip_ai=args.skip_ai,
         )
-        safe_resolve_path(work_dir, "track_registry.json").write_text(
-            registry.model_dump_json(indent=2), encoding="utf-8"
+        _write_json_atomic(
+            safe_resolve_path(work_dir, "track_registry.json"),
+            registry.model_dump_json(indent=2),
         )
-        safe_resolve_path(work_dir, "edl_v1.json").write_text(
-            plan.model_dump_json(indent=2), encoding="utf-8"
+        _write_json_atomic(
+            safe_resolve_path(work_dir, "edl_v1.json"),
+            plan.model_dump_json(indent=2),
         )
 
         logger.info("Stage 3: solving per-shot camera trajectories")
         solved_plan = solve_framing_plan(manifest, registry, plan)
-        safe_resolve_path(work_dir, "edl_v1_solved.json").write_text(
-            solved_plan.model_dump_json(indent=2), encoding="utf-8"
+        _write_json_atomic(
+            safe_resolve_path(work_dir, "edl_v1_solved.json"),
+            solved_plan.model_dump_json(indent=2),
         )
 
         chunks = plan_render_chunks(
@@ -247,24 +280,38 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage0_probe import run_stage0
 
     job_id = sanitize_identifier(args.job_id, "job_id")
-    with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
-        artifacts_dir = _artifact_root(work_dir, job_id)
-        input_path = _stage_input_video(args.input, artifacts_dir, settings)
+    tenant_id = args.tenant_id
+    local_root = Path(args.local_root).resolve() if args.local_root else None
+    manifest_uri = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}/media_manifest.json"
 
-        manifest = run_stage0(input_path, output_dir=artifacts_dir)
-        manifest = manifest.model_copy(update={"job_id": job_id})
-        manifest_path = safe_resolve_path(artifacts_dir, "media_manifest.json")
-        manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    try:
+        if args.sync_db:
+            db_reporter.report_stage0_started(settings, job_id, tenant_id)
 
-        if args.upload_gcs:
-            prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
-            _upload_file_to_gcs(
-                manifest_path,
-                f"{prefix}/media_manifest.json",
-                settings,
-                content_type="application/json",
-            )
-    return 0
+        with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
+            artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
+            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
+
+            manifest = run_stage0(input_path, output_dir=artifacts_dir)
+            manifest = manifest.model_copy(update={"job_id": job_id})
+            manifest_path = safe_resolve_path(artifacts_dir, "media_manifest.json")
+            _write_json_atomic(manifest_path, manifest.model_dump_json(indent=2))
+
+            if args.upload_gcs and local_root is None:
+                _upload_file_to_gcs(
+                    manifest_path,
+                    manifest_uri,
+                    settings,
+                    content_type="application/json",
+                )
+
+        if args.sync_db:
+            db_reporter.report_stage0_complete(settings, job_id, tenant_id, manifest, manifest_uri)
+        return 0
+    except Exception as exc:
+        if args.sync_db:
+            db_reporter.report_failure(settings, job_id, tenant_id, "STAGE0_FAILED", str(exc))
+        raise
 
 
 def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
@@ -272,98 +319,146 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage3_camera import solve_framing_plan
 
     job_id = sanitize_identifier(args.job_id, "job_id")
+    tenant_id = args.tenant_id
     preset = ContentPreset(args.preset)
     smoothing = SmoothingPreset(args.smoothing)
     aspect = TargetAspect(args.aspect)
+    local_root = Path(args.local_root).resolve() if args.local_root else None
+    gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
 
-    with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
-        artifacts_dir = _artifact_root(work_dir, job_id)
-        input_path = _stage_input_video(args.input, artifacts_dir, settings)
+    try:
+        if args.sync_db:
+            db_reporter.report_stage2_started(settings, job_id, tenant_id)
 
-        gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
-        manifest_spec = (
-            f"{gcs_prefix}/media_manifest.json"
-            if args.from_gcs
-            else safe_resolve_path(artifacts_dir, "media_manifest.json")
-        )
-        manifest = MediaManifest.model_validate_json(
-            _download_json_if_gcs(
-                manifest_spec, artifacts_dir, "media_manifest.json", settings
-            ).read_text(encoding="utf-8")
-        )
+        with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
+            artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
+            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
 
-        registry, plan = run_gemini_video_director(
-            input_path,
-            manifest,
-            settings,
-            source_gcs_uri=args.source_gcs_uri,
-            preset=preset,
-            smoothing=smoothing,
-            target_aspect=aspect,
-            fps=args.video_fps,
-            skip_ai=args.skip_ai,
-        )
-        registry_path = safe_resolve_path(artifacts_dir, "track_registry.json")
-        registry_path.write_text(registry.model_dump_json(indent=2), encoding="utf-8")
-
-        solved_plan = solve_framing_plan(manifest, registry, plan)
-        edl_path = safe_resolve_path(artifacts_dir, f"edl_v{solved_plan.edl_version}.json")
-        edl_path.write_text(solved_plan.model_dump_json(indent=2), encoding="utf-8")
-
-        if args.upload_gcs:
-            _upload_file_to_gcs(
-                registry_path,
-                f"{gcs_prefix}/track_registry.json",
-                settings,
-                content_type="application/json",
+            manifest_spec: str | Path = (
+                f"{gcs_prefix}/media_manifest.json"
+                if (args.from_gcs and local_root is None)
+                else safe_resolve_path(artifacts_dir, "media_manifest.json")
             )
-            _upload_file_to_gcs(
-                edl_path,
-                f"{gcs_prefix}/edl_v{solved_plan.edl_version}.json",
-                settings,
-                content_type="application/json",
+            manifest = MediaManifest.model_validate_json(
+                _download_json_if_gcs(
+                    manifest_spec,
+                    work_dir,
+                    "media_manifest.json",
+                    settings,
+                    local_root=local_root,
+                ).read_text(encoding="utf-8")
             )
-    return 0
+
+            registry, plan = run_gemini_video_director(
+                input_path,
+                manifest,
+                settings,
+                source_gcs_uri=args.source_gcs_uri,
+                preset=preset,
+                smoothing=smoothing,
+                target_aspect=aspect,
+                fps=args.video_fps,
+                skip_ai=args.skip_ai,
+            )
+            registry_path = safe_resolve_path(artifacts_dir, "track_registry.json")
+            _write_json_atomic(registry_path, registry.model_dump_json(indent=2))
+
+            solved_plan = solve_framing_plan(manifest, registry, plan)
+            edl_filename = f"edl_v{solved_plan.edl_version}.json"
+            edl_path = safe_resolve_path(artifacts_dir, edl_filename)
+            _write_json_atomic(edl_path, solved_plan.model_dump_json(indent=2))
+
+            registry_uri = f"{gcs_prefix}/track_registry.json"
+            edl_uri = f"{gcs_prefix}/{edl_filename}"
+            if args.upload_gcs and local_root is None:
+                _upload_file_to_gcs(
+                    registry_path,
+                    registry_uri,
+                    settings,
+                    content_type="application/json",
+                )
+                _upload_file_to_gcs(
+                    edl_path,
+                    edl_uri,
+                    settings,
+                    content_type="application/json",
+                )
+
+        if args.sync_db:
+            db_reporter.report_stage2_complete(
+                settings,
+                job_id,
+                tenant_id,
+                registry_uri,
+                solved_plan,
+                edl_uri,
+            )
+        return 0
+    except Exception as exc:
+        if args.sync_db:
+            db_reporter.report_failure(settings, job_id, tenant_id, "STAGE2_FAILED", str(exc))
+        raise
 
 
 def _load_render_inputs(
     artifacts_dir: Path,
+    scratch_dir: Path,
     job_id: str,
     edl_version: int,
     from_gcs: bool,
     settings: Settings,
+    *,
+    local_root: Path | None = None,
 ) -> tuple[MediaManifest, TrackRegistry, FramingPlan]:
+    use_gcs = from_gcs and local_root is None
     gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
     manifest_src: str | Path = (
         f"{gcs_prefix}/media_manifest.json"
-        if from_gcs
+        if use_gcs
         else safe_resolve_path(artifacts_dir, "media_manifest.json")
     )
     registry_src: str | Path = (
         f"{gcs_prefix}/track_registry.json"
-        if from_gcs
+        if use_gcs
         else safe_resolve_path(artifacts_dir, "track_registry.json")
     )
     edl_src: str | Path = (
         f"{gcs_prefix}/edl_v{edl_version}.json"
-        if from_gcs
+        if use_gcs
         else safe_resolve_path(artifacts_dir, f"edl_v{edl_version}.json")
     )
     manifest_file = _download_json_if_gcs(
-        manifest_src, artifacts_dir, "media_manifest.json", settings
+        manifest_src, scratch_dir, "media_manifest.json", settings, local_root=local_root
     )
     manifest = MediaManifest.model_validate_json(manifest_file.read_text(encoding="utf-8"))
     registry = TrackRegistry.model_validate_json(
         _download_json_if_gcs(
-            registry_src, artifacts_dir, "track_registry.json", settings
+            registry_src, scratch_dir, "track_registry.json", settings, local_root=local_root
         ).read_text(encoding="utf-8")
     )
     plan = FramingPlan.model_validate_json(
         _download_json_if_gcs(
-            edl_src, artifacts_dir, f"edl_v{edl_version}.json", settings
+            edl_src, scratch_dir, f"edl_v{edl_version}.json", settings, local_root=local_root
         ).read_text(encoding="utf-8")
     )
     return manifest, registry, plan
+
+
+def _resolve_render_output_path(
+    args: argparse.Namespace,
+    artifacts_dir: Path,
+    run_id: str,
+    local_root: Path | None,
+) -> Path:
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+    elif local_root is not None and args.output_gcs_uri:
+        _, blob_name = _parse_gcs_uri(args.output_gcs_uri)
+        out_path = _resolve_local_root_path(local_root, blob_name)
+    else:
+        out_path = safe_resolve_path(artifacts_dir, f"final_{run_id}.mp4")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    return out_path
 
 
 def _cmd_render_single(args: argparse.Namespace, settings: Settings) -> int:
@@ -372,32 +467,77 @@ def _cmd_render_single(args: argparse.Namespace, settings: Settings) -> int:
 
     job_id = sanitize_identifier(args.job_id, "job_id")
     run_id = sanitize_identifier(args.render_run_id, "render_run_id")
+    tenant_id = args.tenant_id
+    local_root = Path(args.local_root).resolve() if args.local_root else None
+    t0 = time.monotonic()
 
-    with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
-        artifacts_dir = _artifact_root(work_dir, job_id)
-        input_path = _stage_input_video(args.input, artifacts_dir, settings)
-        manifest, registry, plan = _load_render_inputs(
-            artifacts_dir, job_id, args.edl_version, args.from_gcs, settings
-        )
-        solved_plan = solve_framing_plan(manifest, registry, plan)
-        out_path = (
-            Path(args.output).expanduser().resolve()
-            if args.output
-            else safe_resolve_path(artifacts_dir, f"final_{run_id}.mp4")
-        )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        render_video(
-            input_path,
-            out_path,
-            manifest,
-            solved_plan,
-            start_shot_idx=0,
-            end_shot_idx=None,
-            video_only=False,
-        )
-        if args.output_gcs_uri:
-            _upload_file_to_gcs(out_path, args.output_gcs_uri, settings, content_type="video/mp4")
-    return 0
+    try:
+        if args.sync_db:
+            db_reporter.report_render_started(
+                settings, job_id, tenant_id, run_id, label="Single-pass render"
+            )
+
+        with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
+            artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
+            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
+            manifest, registry, plan = _load_render_inputs(
+                artifacts_dir,
+                work_dir,
+                job_id,
+                args.edl_version,
+                args.from_gcs,
+                settings,
+                local_root=local_root,
+            )
+            solved_plan = solve_framing_plan(manifest, registry, plan)
+            out_path = _resolve_render_output_path(args, artifacts_dir, run_id, local_root)
+            render_video(
+                input_path,
+                out_path,
+                manifest,
+                solved_plan,
+                start_shot_idx=0,
+                end_shot_idx=None,
+                video_only=False,
+            )
+            output_bytes = out_path.stat().st_size if out_path.is_file() else 0
+            output_uri = (
+                args.output_gcs_uri
+                or f"gs://{settings.outputs_bucket}/outputs/{tenant_id}/{job_id}/{run_id}/final.mp4"
+            )
+            if args.output_gcs_uri and local_root is None:
+                _upload_file_to_gcs(
+                    out_path, args.output_gcs_uri, settings, content_type="video/mp4"
+                )
+            low_res = manifest.media.display_height < 720
+            out_w, out_h = solved_plan.target_aspect.canvas_size(low_res=low_res)
+            codec_summary = {
+                "video": "h264",
+                "audio": "aac" if manifest.media.has_audio else "none",
+                "width": out_w,
+                "height": out_h,
+                "faststart": True,
+            }
+
+        if args.sync_db:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            db_reporter.report_render_complete(
+                settings,
+                job_id,
+                tenant_id,
+                run_id,
+                output_uri,
+                output_bytes=output_bytes,
+                codec_summary=codec_summary,
+                duration_ms=elapsed_ms,
+            )
+        return 0
+    except Exception as exc:
+        if args.sync_db:
+            db_reporter.report_failure(
+                settings, job_id, tenant_id, "RENDER_FAILED", str(exc), render_run_id=run_id
+            )
+        raise
 
 
 def _cmd_render_map(args: argparse.Namespace, settings: Settings) -> int:
@@ -406,66 +546,90 @@ def _cmd_render_map(args: argparse.Namespace, settings: Settings) -> int:
 
     job_id = sanitize_identifier(args.job_id, "job_id")
     run_id = sanitize_identifier(args.render_run_id, "render_run_id")
+    tenant_id = args.tenant_id
+    local_root = Path(args.local_root).resolve() if args.local_root else None
     task_index, task_count = get_cloud_run_task_index()
 
-    with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
-        artifacts_dir = _artifact_root(work_dir, job_id)
-        render_dir = safe_resolve_path(artifacts_dir, "renders", run_id)
-        render_dir.mkdir(parents=True, exist_ok=True)
-
-        input_path = _stage_input_video(args.input, artifacts_dir, settings)
-        manifest, registry, plan = _load_render_inputs(
-            artifacts_dir, job_id, args.edl_version, args.from_gcs, settings
-        )
-        chunk_manifest = build_chunk_manifest(
-            job_id=job_id,
-            render_run_id=run_id,
-            edl_version=args.edl_version,
-            shots=manifest.shots,
-            target_chunk_sec=float(settings.map_chunk_target_sec),
-            single_task_max_sec=float(settings.map_reduce_threshold_sec),
-            max_tasks=min(settings.max_map_tasks, max(1, task_count)),
-        )
-        chunks_json = safe_resolve_path(render_dir, "chunks.json")
-        chunks_json.write_text(chunk_manifest.model_dump_json(indent=2), encoding="utf-8")
-
-        if task_index >= len(chunk_manifest.chunks):
-            logger.info(
-                "Task index %d >= chunk count %d; exiting cleanly.",
-                task_index,
-                len(chunk_manifest.chunks),
-            )
-            return 0
-
-        spec = chunk_manifest.chunks[task_index]
-        chunk_path = safe_resolve_path(render_dir, f"chunk_{task_index:04d}.mp4")
-        solved_plan = solve_framing_plan(manifest, registry, plan)
-        render_video(
-            input_path,
-            chunk_path,
-            manifest,
-            solved_plan,
-            start_shot_idx=spec.start_shot_idx,
-            end_shot_idx=spec.end_shot_idx,
-            video_only=True,
-        )
-
-        if args.upload_gcs:
-            gcs_render = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}/renders/{run_id}"
-            _upload_file_to_gcs(
-                chunks_json,
-                f"{gcs_render}/chunks.json",
+    try:
+        if args.sync_db:
+            db_reporter.report_render_started(
                 settings,
-                content_type="application/json",
+                job_id,
+                tenant_id,
+                run_id,
+                label=f"Map task {task_index + 1}/{task_count}",
             )
-            _upload_file_to_gcs(
+
+        with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
+            artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
+            render_dir = safe_resolve_path(artifacts_dir, "renders", run_id)
+            render_dir.mkdir(parents=True, exist_ok=True)
+
+            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
+            manifest, registry, plan = _load_render_inputs(
+                artifacts_dir,
+                work_dir,
+                job_id,
+                args.edl_version,
+                args.from_gcs,
+                settings,
+                local_root=local_root,
+            )
+            chunk_manifest = build_chunk_manifest(
+                job_id=job_id,
+                render_run_id=run_id,
+                edl_version=args.edl_version,
+                shots=manifest.shots,
+                target_chunk_sec=float(settings.map_chunk_target_sec),
+                single_task_max_sec=float(settings.map_reduce_threshold_sec),
+                max_tasks=min(settings.max_map_tasks, max(1, task_count)),
+            )
+            chunks_json = safe_resolve_path(render_dir, "chunks.json")
+            _write_json_atomic(chunks_json, chunk_manifest.model_dump_json(indent=2))
+
+            if task_index >= len(chunk_manifest.chunks):
+                logger.info(
+                    "Task index %d >= chunk count %d; exiting cleanly.",
+                    task_index,
+                    len(chunk_manifest.chunks),
+                )
+                return 0
+
+            spec = chunk_manifest.chunks[task_index]
+            chunk_path = safe_resolve_path(render_dir, f"chunk_{task_index:04d}.mp4")
+            solved_plan = solve_framing_plan(manifest, registry, plan)
+            render_video(
+                input_path,
                 chunk_path,
-                f"{gcs_render}/chunk_{task_index:04d}.mp4",
-                settings,
-                content_type="video/mp4",
-                metadata={"expected_frame_count": str(spec.expected_frames)},
+                manifest,
+                solved_plan,
+                start_shot_idx=spec.start_shot_idx,
+                end_shot_idx=spec.end_shot_idx,
+                video_only=True,
             )
-    return 0
+
+            if args.upload_gcs and local_root is None:
+                gcs_render = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}/renders/{run_id}"
+                _upload_file_to_gcs(
+                    chunks_json,
+                    f"{gcs_render}/chunks.json",
+                    settings,
+                    content_type="application/json",
+                )
+                _upload_file_to_gcs(
+                    chunk_path,
+                    f"{gcs_render}/chunk_{task_index:04d}.mp4",
+                    settings,
+                    content_type="video/mp4",
+                    metadata={"expected_frame_count": str(spec.expected_frames)},
+                )
+        return 0
+    except Exception as exc:
+        if args.sync_db:
+            db_reporter.report_failure(
+                settings, job_id, tenant_id, "RENDER_MAP_FAILED", str(exc), render_run_id=run_id
+            )
+        raise
 
 
 def _cmd_render_reduce(args: argparse.Namespace, settings: Settings) -> int:
@@ -473,60 +637,123 @@ def _cmd_render_reduce(args: argparse.Namespace, settings: Settings) -> int:
 
     job_id = sanitize_identifier(args.job_id, "job_id")
     run_id = sanitize_identifier(args.render_run_id, "render_run_id")
+    tenant_id = args.tenant_id
+    local_root = Path(args.local_root).resolve() if args.local_root else None
+    t0 = time.monotonic()
 
-    with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
-        artifacts_dir = _artifact_root(work_dir, job_id)
-        render_dir = safe_resolve_path(artifacts_dir, "renders", run_id)
-        render_dir.mkdir(parents=True, exist_ok=True)
-
-        input_path = _stage_input_video(args.input, artifacts_dir, settings)
-        gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
-        manifest_src: str | Path = (
-            f"{gcs_prefix}/media_manifest.json"
-            if args.from_gcs
-            else safe_resolve_path(artifacts_dir, "media_manifest.json")
-        )
-        chunks_src: str | Path = (
-            f"{gcs_prefix}/renders/{run_id}/chunks.json"
-            if args.from_gcs
-            else safe_resolve_path(render_dir, "chunks.json")
-        )
-        manifest = MediaManifest.model_validate_json(
-            _download_json_if_gcs(
-                manifest_src, artifacts_dir, "media_manifest.json", settings
-            ).read_text(encoding="utf-8")
-        )
-        chunk_manifest = ChunkManifest.model_validate_json(
-            _download_json_if_gcs(chunks_src, render_dir, "chunks.json", settings).read_text(
-                encoding="utf-8"
+    try:
+        if args.sync_db:
+            db_reporter.report_render_started(
+                settings, job_id, tenant_id, run_id, label="Reduce concat & audio mux"
             )
-        )
 
-        chunk_paths: list[Path] = []
-        client = storage.Client(project=settings.gcp_project) if args.from_gcs else None
-        for spec in chunk_manifest.chunks:
-            chunk_name = f"chunk_{spec.chunk_index:04d}.mp4"
-            local_chunk = safe_resolve_path(render_dir, chunk_name)
-            if args.from_gcs and client is not None:
-                blob_path = f"artifacts/{job_id}/renders/{run_id}/{chunk_name}"
-                client.bucket(settings.artifacts_bucket).blob(blob_path).download_to_filename(
-                    str(local_chunk)
+        with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
+            artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
+            render_dir = safe_resolve_path(artifacts_dir, "renders", run_id)
+            render_dir.mkdir(parents=True, exist_ok=True)
+
+            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
+            use_gcs = args.from_gcs and local_root is None
+            gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
+            manifest_src: str | Path = (
+                f"{gcs_prefix}/media_manifest.json"
+                if use_gcs
+                else safe_resolve_path(artifacts_dir, "media_manifest.json")
+            )
+            chunks_src: str | Path = (
+                f"{gcs_prefix}/renders/{run_id}/chunks.json"
+                if use_gcs
+                else safe_resolve_path(render_dir, "chunks.json")
+            )
+            manifest = MediaManifest.model_validate_json(
+                _download_json_if_gcs(
+                    manifest_src, work_dir, "media_manifest.json", settings, local_root=local_root
+                ).read_text(encoding="utf-8")
+            )
+            chunk_manifest = ChunkManifest.model_validate_json(
+                _download_json_if_gcs(
+                    chunks_src, render_dir, "chunks.json", settings, local_root=local_root
+                ).read_text(encoding="utf-8")
+            )
+
+            chunk_paths: list[Path] = []
+            client = storage.Client(project=settings.gcp_project) if use_gcs else None
+            for spec in chunk_manifest.chunks:
+                chunk_name = f"chunk_{spec.chunk_index:04d}.mp4"
+                local_chunk = safe_resolve_path(render_dir, chunk_name)
+                if use_gcs and client is not None:
+                    blob_path = f"artifacts/{job_id}/renders/{run_id}/{chunk_name}"
+                    client.bucket(settings.artifacts_bucket).blob(blob_path).download_to_filename(
+                        str(local_chunk)
+                    )
+                if not local_chunk.is_file():
+                    raise FileNotFoundError(f"Missing rendered map chunk: {local_chunk}")
+                chunk_paths.append(local_chunk)
+
+            out_path = _resolve_render_output_path(args, artifacts_dir, run_id, local_root)
+            concat_and_mux_audio(chunk_paths, input_path, out_path, manifest.media)
+            output_bytes = out_path.stat().st_size if out_path.is_file() else 0
+            output_uri = (
+                args.output_gcs_uri
+                or f"gs://{settings.outputs_bucket}/outputs/{tenant_id}/{job_id}/{run_id}/final.mp4"
+            )
+            if args.output_gcs_uri and local_root is None:
+                _upload_file_to_gcs(
+                    out_path, args.output_gcs_uri, settings, content_type="video/mp4"
                 )
-            if not local_chunk.is_file():
-                raise FileNotFoundError(f"Missing rendered map chunk: {local_chunk}")
-            chunk_paths.append(local_chunk)
+            codec_summary = {
+                "video": "h264",
+                "audio": "aac" if manifest.media.has_audio else "none",
+                "faststart": True,
+            }
 
-        out_path = (
-            Path(args.output).expanduser().resolve()
-            if args.output
-            else safe_resolve_path(artifacts_dir, f"final_{run_id}.mp4")
+        if args.sync_db:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            db_reporter.report_render_complete(
+                settings,
+                job_id,
+                tenant_id,
+                run_id,
+                output_uri,
+                output_bytes=output_bytes,
+                codec_summary=codec_summary,
+                duration_ms=elapsed_ms,
+            )
+        return 0
+    except Exception as exc:
+        if args.sync_db:
+            db_reporter.report_failure(
+                settings,
+                job_id,
+                tenant_id,
+                "RENDER_REDUCE_FAILED",
+                str(exc),
+                render_run_id=run_id,
+            )
+        raise
+
+
+def _cmd_mark_failed(args: argparse.Namespace, settings: Settings) -> int:
+    job_id = sanitize_identifier(args.job_id, "job_id")
+    run_id = (
+        sanitize_identifier(args.render_run_id, "render_run_id") if args.render_run_id else None
+    )
+    if args.sync_db:
+        db_reporter.report_failure(
+            settings,
+            job_id,
+            args.tenant_id,
+            args.error_code,
+            args.error_message,
+            render_run_id=run_id,
         )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        concat_and_mux_audio(chunk_paths, input_path, out_path, manifest.media)
-
-        if args.output_gcs_uri:
-            _upload_file_to_gcs(out_path, args.output_gcs_uri, settings, content_type="video/mp4")
     return 0
+
+
+def _add_bridge_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--tenant-id", default="dev-local")
+    subparser.add_argument("--sync-db", action="store_true")
+    subparser.add_argument("--local-root", default=None)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -577,6 +804,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s0.add_argument("--input", required=True, help="Local path or gs:// source URI")
     p_s0.add_argument("--work-dir", default=None)
     p_s0.add_argument("--upload-gcs", action="store_true")
+    _add_bridge_flags(p_s0)
 
     # 3. Cloud Run Job: stage2
     p_s2 = subparsers.add_parser(
@@ -605,6 +833,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_s2.add_argument("--skip-ai", action="store_true")
     p_s2.add_argument("--from-gcs", action="store_true")
     p_s2.add_argument("--upload-gcs", action="store_true")
+    _add_bridge_flags(p_s2)
 
     # 4. Cloud Run Job: render-single
     p_rs = subparsers.add_parser("render-single", help="Single-task render fast path")
@@ -616,6 +845,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--output-gcs-uri", default=None)
     p_rs.add_argument("--work-dir", default=None)
     p_rs.add_argument("--from-gcs", action="store_true")
+    _add_bridge_flags(p_rs)
 
     # 5. Cloud Run Job: render-map
     p_rm = subparsers.add_parser("render-map", help="Map task for shot-aligned chunk rendering")
@@ -626,6 +856,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--work-dir", default=None)
     p_rm.add_argument("--from-gcs", action="store_true")
     p_rm.add_argument("--upload-gcs", action="store_true")
+    _add_bridge_flags(p_rm)
 
     # 6. Cloud Run Job: render-reduce
     p_rr = subparsers.add_parser("render-reduce", help="Reduce task: lossless concat + audio mux")
@@ -637,6 +868,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr.add_argument("--output-gcs-uri", default=None)
     p_rr.add_argument("--work-dir", default=None)
     p_rr.add_argument("--from-gcs", action="store_true")
+    _add_bridge_flags(p_rr)
+
+    # 7. Cloud Workflows failure reporter: mark-failed
+    p_mf = subparsers.add_parser("mark-failed", help="Record workflow/worker failure in DB")
+    p_mf.add_argument("--job-id", required=True)
+    p_mf.add_argument("--tenant-id", default="dev-local")
+    p_mf.add_argument("--error-code", default="WORKFLOW_FAILED")
+    p_mf.add_argument("--error-message", default="Workflow execution failed.")
+    p_mf.add_argument("--render-run-id", default=None)
+    p_mf.add_argument("--sync-db", action="store_true")
 
     return parser
 
@@ -654,6 +895,7 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
         "render-single": _cmd_render_single,
         "render-map": _cmd_render_map,
         "render-reduce": _cmd_render_reduce,
+        "mark-failed": _cmd_mark_failed,
     }
     return dispatch[args.command](args, cfg)
 

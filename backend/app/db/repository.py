@@ -585,3 +585,240 @@ class JobRepository:
         )
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
+
+    async def update_stage_progress(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        checkpoint_stage: str,
+        progress_pct: int,
+        message: str,
+        ensure_status: JobStatus | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> JobRow:
+        """Advance job status if needed and record checkpoint + stage_progress SSE event."""
+        row = await self.require_job(job_id, tenant_id)
+        current_status = JobStatus(row.status)
+        now = datetime.now(UTC)
+        if ensure_status is not None and current_status != ensure_status:
+            if ensure_status in ALLOWED_TRANSITIONS[current_status]:
+                row.status = ensure_status.value
+                current_status = ensure_status
+            else:
+                raise InvalidStateTransitionError(
+                    f"Transition {current_status.value} -> {ensure_status.value} is not allowed."
+                )
+
+        row.checkpoint_stage = checkpoint_stage
+        row.progress_pct = max(0, min(100, progress_pct))
+        row.row_version += 1
+        row.updated_at = now
+
+        await self.append_event(
+            job_id=job_id,
+            event_type="stage_progress",
+            status=current_status,
+            stage=checkpoint_stage,
+            progress_pct=row.progress_pct,
+            message=message,
+            payload=payload or {},
+        )
+        await self._session.commit()
+        await self._session.refresh(row)
+        return row
+
+    async def update_media_probe(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        duration_sec: float,
+        media_width: int,
+        media_height: int,
+        media_manifest_gcs: str,
+        shots_count: int = 0,
+    ) -> JobRow:
+        """Persist Stage 0 probe outputs and emit STAGE0_DONE progress event."""
+        row = await self.require_job(job_id, tenant_id)
+        now = datetime.now(UTC)
+        if JobStatus(row.status) == JobStatus.QUEUED_ANALYSIS:
+            row.status = JobStatus.ANALYZING.value
+        row.duration_sec = duration_sec
+        row.media_manifest_gcs = media_manifest_gcs
+        row.checkpoint_stage = "STAGE0_DONE"
+        row.progress_pct = 35
+        row.row_version += 1
+        row.updated_at = now
+
+        await self.append_event(
+            job_id=job_id,
+            event_type="stage_progress",
+            status=JobStatus(row.status),
+            stage="STAGE0_DONE",
+            progress_pct=35,
+            message=(
+                f"Probed {media_width}x{media_height} ({duration_sec:.1f}s, {shots_count} shots)."
+            ),
+            payload={
+                "media_duration_sec": duration_sec,
+                "media_width": media_width,
+                "media_height": media_height,
+                "shots": shots_count,
+                "media_manifest_gcs_uri": media_manifest_gcs,
+            },
+        )
+        await self._session.commit()
+        await self._session.refresh(row)
+        return row
+
+    async def record_analysis_complete(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        track_registry_gcs: str,
+        edl_gcs_uri: str,
+        edl_summary: dict[str, Any],
+        source_model: str,
+        cost_metrics: dict[str, Any] | None = None,
+    ) -> JobRow:
+        """Persist Stage 2 Air Gap outputs (EDL v1 + TrackRegistry) and enter AWAITING_AUDIT."""
+        row = await self.require_job(job_id, tenant_id)
+        now = datetime.now(UTC)
+
+        existing_v1 = await self.get_edl_version(job_id, 1)
+        if existing_v1 is None:
+            self._session.add(
+                EdlVersionRow(
+                    job_id=job_id,
+                    version=1,
+                    author_type="SYSTEM",
+                    author_id=source_model,
+                    edl_gcs_uri=edl_gcs_uri,
+                    edl_summary=edl_summary,
+                    created_at=now,
+                )
+            )
+            await self._session.flush()
+        else:
+            existing_v1.edl_gcs_uri = edl_gcs_uri
+            existing_v1.edl_summary = edl_summary
+
+        row.track_registry_gcs = track_registry_gcs
+        row.active_edl_version = max(1, row.active_edl_version)
+        row.checkpoint_stage = "AWAITING_AUDIT"
+        row.progress_pct = 100
+        row.status = JobStatus.AWAITING_AUDIT.value
+        row.error_code = None
+        row.error_message = None
+        if cost_metrics is not None:
+            row.cost_metrics_json = cost_metrics
+        row.row_version += 1
+        row.updated_at = now
+
+        await self.append_event(
+            job_id=job_id,
+            event_type="job_status",
+            status=JobStatus.AWAITING_AUDIT,
+            stage="AWAITING_AUDIT",
+            progress_pct=100,
+            message="Analysis complete. Ready for HITL audit.",
+            payload={
+                "active_edl_version": row.active_edl_version,
+                "track_registry_gcs_uri": track_registry_gcs,
+                "edl_gcs_uri": edl_gcs_uri,
+            },
+        )
+        await self._session.commit()
+        await self._session.refresh(row)
+        return row
+
+    async def mark_render_run_started(
+        self,
+        job_id: str,
+        tenant_id: str,
+        render_run_id: str,
+        *,
+        label: str = "Rendering",
+        progress_pct: int = 15,
+    ) -> RenderRunRow:
+        """Idempotently transition QUEUED_RENDER -> RENDERING across concurrent Map tasks."""
+        row = await self.require_job(job_id, tenant_id)
+        run_row = await self.get_render_run(job_id, render_run_id)
+        if run_row is None:
+            raise JobNotFoundError(f"Render run {render_run_id} not found.")
+        now = datetime.now(UTC)
+
+        if run_row.status == JobStatus.QUEUED_RENDER.value:
+            run_row.status = JobStatus.RENDERING.value
+        if row.status == JobStatus.QUEUED_RENDER.value:
+            row.status = JobStatus.RENDERING.value
+        row.checkpoint_stage = "STAGE_3_4_RENDER"
+        row.progress_pct = max(row.progress_pct, min(95, progress_pct))
+        row.row_version += 1
+        row.updated_at = now
+
+        await self.append_event(
+            job_id=job_id,
+            event_type="stage_progress",
+            status=JobStatus(row.status),
+            stage="STAGE_3_4_RENDER",
+            progress_pct=row.progress_pct,
+            message=f"{label} in progress.",
+            payload={"render_run_id": render_run_id, "label": label},
+        )
+        await self._session.commit()
+        await self._session.refresh(run_row)
+        return run_row
+
+    async def record_failure(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        error_code: str,
+        error_message: str,
+        render_run_id: str | None = None,
+    ) -> JobRow:
+        """Mark job (and optional render_run) FAILED while preserving last_good_render_id."""
+        if render_run_id:
+            existing_run = await self.get_render_run(job_id, render_run_id)
+            if existing_run is not None:
+                await self.fail_render_run(
+                    job_id,
+                    tenant_id,
+                    render_run_id,
+                    error_code=error_code,
+                    error_message=error_message,
+                )
+                return await self.require_job(job_id, tenant_id)
+
+        row = await self.require_job(job_id, tenant_id)
+        terminal = {
+            JobStatus.COMPLETED.value,
+            JobStatus.FAILED.value,
+            JobStatus.CANCELLED.value,
+        }
+        if row.status in terminal:
+            return row
+
+        now = datetime.now(UTC)
+        row.status = JobStatus.FAILED.value
+        row.error_code = error_code or "WORKER_FAILED"
+        row.error_message = error_message or "Worker stage failed."
+        row.row_version += 1
+        row.updated_at = now
+
+        await self.append_event(
+            job_id=job_id,
+            event_type="job_error",
+            status=JobStatus.FAILED,
+            stage=row.checkpoint_stage or "WORKER",
+            progress_pct=row.progress_pct,
+            message=row.error_message,
+            payload={"error_code": row.error_code},
+        )
+        await self._session.commit()
+        await self._session.refresh(row)
+        return row

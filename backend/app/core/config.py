@@ -31,10 +31,13 @@ class Settings(BaseSettings):
     outputs_bucket: str = "fsa-smart-crop"
     signing_service_account_email: str = ""
 
-    # Cloud Workflows
+    # Cloud Workflows & Local Subprocess Runtime
     analysis_workflow_name: str = "analysis-workflow"
     render_workflow_name: str = "render-workflow"
     workflow_mode: Literal["cloud_workflows", "local_subprocess"] = "local_subprocess"
+    local_storage_dir: str = "./.local_data"
+    local_skip_ai: bool = False
+    local_base_url: str = "http://127.0.0.1:8000"
 
     # Vertex AI (Dec 2026 1P Stack — Option B Native Video Understanding)
     gemini_model: str = "gemini-4-hydrogen"

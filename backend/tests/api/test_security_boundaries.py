@@ -599,13 +599,16 @@ async def test_workflows_yaml_dockerfile_and_orchestrator_contract_parity() -> N
     assert render_path.is_file()
     assert dockerfile_path.is_file()
 
-    # 1. Valid YAML, zero quoted "${...}", zero retired Option A tools
+    # 1. Valid YAML, zero quoted "${...}", zero retired Option A tools, --sync-db & mark-failed
     required_args_pattern = re.compile(r"\$\{[^}]*\bargs\.([A-Za-z0-9_]+)\b")
     for wf_path in (analysis_path, render_path):
         raw = wf_path.read_text(encoding="utf-8")
         parsed = yaml.safe_load(raw)
         assert isinstance(parsed, dict) and "main" in parsed
         assert '"${' not in raw and "'${" not in raw
+        assert "--sync-db" in raw
+        assert "--tenant-id" in raw
+        assert "mark-failed" in raw
         lower = raw.lower()
         assert "chirp_3" not in lower
         assert "mediapipe" not in lower
@@ -658,3 +661,55 @@ async def test_workflows_yaml_dockerfile_and_orchestrator_contract_parity() -> N
     assert not missing_render, f"render_workflow.yaml missing args: {missing_render}"
     assert captured_args["render-workflow"]["source_gcs_uri"].startswith("gs://")
     assert captured_args["render-workflow"]["output_gcs_uri"].endswith("/run-1/final.mp4")
+
+
+@pytest.mark.api
+async def test_local_storage_routes_disabled_in_prod_and_reject_tampered_tokens(
+    tmp_path: Path,
+) -> None:
+    # 1. Prod / Cloud Workflows app MUST NOT mount /api/v1/local-storage/* routes
+    prod_settings = Settings(
+        environment="prod",
+        workflow_mode="cloud_workflows",
+        auth_mode="iap",
+        iap_audience="/projects/123/global/backendServices/456",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'prod_nolocal.db'}",
+    )
+    prod_app, prod_engine, _, _, _ = await _make_test_app(tmp_path, settings=prod_settings)
+    try:
+        route_paths = {getattr(r, "path", "") for r in prod_app.routes}
+        assert not any("/local-storage/" in p for p in route_paths)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=prod_app), base_url="http://127.0.0.1"
+        ) as client:
+            assert (await client.post("/api/v1/local-storage/upload/fake.tok")).status_code == 404
+            assert (await client.put("/api/v1/local-storage/upload/fake.tok")).status_code == 404
+            assert (await client.get("/api/v1/local-storage/objects/fake.tok")).status_code == 404
+    finally:
+        await prod_engine.dispose()
+
+    # 2. Local mode mounts /local-storage/* but strictly rejects tampered HMAC tokens (403)
+    local_settings = Settings(
+        environment="local",
+        workflow_mode="local_subprocess",
+        auth_mode="dev_bypass",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'local_tok.db'}",
+        local_storage_dir=str(tmp_path / "store"),
+        local_base_url="http://127.0.0.1",
+    )
+    local_app = create_app(local_settings)
+    async with (
+        local_app.router.lifespan_context(local_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=local_app), base_url="http://127.0.0.1"
+        ) as client,
+    ):
+        assert (
+            await client.post(
+                "/api/v1/local-storage/upload/tampered.signature",
+                headers={"x-goog-resumable": "start", "x-goog-content-length-range": "1,100"},
+            )
+        ).status_code == 403
+        assert (
+            await client.get("/api/v1/local-storage/objects/tampered.signature")
+        ).status_code == 403

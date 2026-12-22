@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.api.v1 import demos, edl, events, health, jobs
+from app.api.v1 import demos, edl, events, health, jobs, local_storage
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import TenantRateLimiter
 from app.core.security_headers import SecurityHeadersMiddleware
@@ -17,28 +20,42 @@ from app.db.repository import ConflictError, InvalidStateTransitionError, JobNot
 from app.db.session import create_engine_for_url, create_session_factory, init_db
 from app.services.gcs_signer import (
     GcsMediaStorageService,
-    InMemoryStorageService,
     MediaStorageService,
 )
+from app.services.local_runtime import LocalDiskStorageService, LocalSubprocessOrchestrator
 from app.services.orchestrator import (
     CloudWorkflowsOrchestrator,
-    InMemoryRecordingOrchestrator,
     JobOrchestrator,
 )
 
 logger = logging.getLogger("smartcrop.api")
 
 
+def _is_local_subprocess_mode(settings: Settings) -> bool:
+    return settings.environment == "local" and settings.workflow_mode == "local_subprocess"
+
+
 def _default_storage(settings: Settings) -> MediaStorageService:
-    if settings.environment == "local" and settings.workflow_mode == "local_subprocess":
-        return InMemoryStorageService()
+    if _is_local_subprocess_mode(settings):
+        return LocalDiskStorageService(
+            Path(settings.local_storage_dir),
+            base_url=settings.local_base_url,
+            max_upload_bytes=settings.max_upload_bytes,
+        )
     return GcsMediaStorageService(settings)
 
 
-def _default_orchestrator(settings: Settings) -> JobOrchestrator:
-    if settings.workflow_mode == "cloud_workflows":
-        return CloudWorkflowsOrchestrator(settings)
-    return InMemoryRecordingOrchestrator()
+def _default_orchestrator(
+    settings: Settings, active_storage: MediaStorageService
+) -> JobOrchestrator:
+    if _is_local_subprocess_mode(settings):
+        root = (
+            active_storage.root_dir
+            if isinstance(active_storage, LocalDiskStorageService)
+            else Path(settings.local_storage_dir)
+        )
+        return LocalSubprocessOrchestrator(settings, root)
+    return CloudWorkflowsOrchestrator(settings)
 
 
 def create_app(
@@ -57,6 +74,11 @@ def create_app(
         owned_engine = create_engine_for_url(cfg.database_url)
         active_session_factory = create_session_factory(owned_engine)
 
+    active_storage = storage if storage is not None else _default_storage(cfg)
+    active_orchestrator = (
+        orchestrator if orchestrator is not None else _default_orchestrator(cfg, active_storage)
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if owned_engine is not None:
@@ -64,6 +86,11 @@ def create_app(
         try:
             yield
         finally:
+            shutdown_fn = getattr(active_orchestrator, "shutdown", None)
+            if callable(shutdown_fn):
+                res = shutdown_fn()
+                if inspect.isawaitable(res):
+                    await res
             if owned_engine is not None:
                 await owned_engine.dispose()
 
@@ -75,10 +102,8 @@ def create_app(
 
     application.state.settings = cfg
     application.state.session_factory = active_session_factory
-    application.state.storage = storage if storage is not None else _default_storage(cfg)
-    application.state.orchestrator = (
-        orchestrator if orchestrator is not None else _default_orchestrator(cfg)
-    )
+    application.state.storage = active_storage
+    application.state.orchestrator = active_orchestrator
     application.state.rate_limiter = TenantRateLimiter(cfg.rate_limit_rpm)
 
     application.add_middleware(
@@ -89,13 +114,16 @@ def create_app(
         allow_headers=[
             "Authorization",
             "Content-Type",
+            "Content-Range",
             "If-Match",
             "Idempotency-Key",
             "Last-Event-ID",
             "X-Dev-Tenant-Id",
             "X-Goog-IAP-JWT-Assertion",
+            "x-goog-resumable",
+            "x-goog-content-length-range",
         ],
-        expose_headers=["ETag", "Retry-After"],
+        expose_headers=["ETag", "Location", "Range", "Retry-After", "Content-Disposition"],
     )
     application.add_middleware(SecurityHeadersMiddleware)
 
@@ -137,10 +165,22 @@ def create_app(
     v1_router.include_router(jobs.router)
     v1_router.include_router(edl.router)
     v1_router.include_router(events.router)
+    # Mount local disk upload/download endpoints ONLY in local_subprocess mode (NEVER staging/prod).
+    if _is_local_subprocess_mode(cfg):
+        v1_router.include_router(local_storage.router)
     application.include_router(v1_router)
 
     return application
 
 
-# Module-level ASGI app for `uvicorn app.main:app` (fails closed on invalid prod config).
-app: FastAPI = create_app()
+_DEFAULT_APP: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy ASGI `app` attribute for `uvicorn app.main:app` without side effects on test import."""
+    global _DEFAULT_APP
+    if name == "app":
+        if _DEFAULT_APP is None:
+            _DEFAULT_APP = create_app()
+        return _DEFAULT_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
