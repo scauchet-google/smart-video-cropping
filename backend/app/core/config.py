@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed runtime configuration for Smart-Cropping Engine V3."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    environment: Literal["local", "staging", "prod"] = "local"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    # GCP Infrastructure (live project defaults)
+    gcp_project: str = "fsa-smart-crop"
+    gcp_region: str = "europe-west1"
+    vertex_location: str = "global"
+    gcs_bucket: str = "fsa-smart-crop"
+    raw_bucket: str = "fsa-smart-crop"
+    artifacts_bucket: str = "fsa-smart-crop"
+    outputs_bucket: str = "fsa-smart-crop"
+    signer_service_account_email: str | None = None
+
+    # Vertex AI & Speech-to-Text V2 (Dec 2026 1P Stack)
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_fallback_model: str = "gemini-3.8-flash"
+    stt_model: str = "chirp_3"
+    stt_location: str = "eu"
+
+    # Security & Quotas
+    auth_mode: Literal["iap", "oidc", "dev_bypass"] = "dev_bypass"
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    allowed_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    max_upload_bytes: int = 10 * 1024 * 1024 * 1024  # 10 GiB
+    max_duration_sec: int = 4 * 3600
+    max_active_jobs_per_tenant: int = 5
+    signed_url_ttl_minutes: int = 15
+    upload_url_ttl_minutes: int = 60
+
+    # Pipeline Tuning
+    map_reduce_threshold_sec: int = 600
+    map_chunk_target_sec: int = 300
+    max_map_tasks: int = 24
+    director_concurrency: int = 4
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def reject_wildcard_origin(cls, origins: list[str]) -> list[str]:
+        if any(origin.strip() == "*" for origin in origins):
+            raise ValueError("Wildcard CORS origin '*' is forbidden.")
+        return origins
+
+    @model_validator(mode="after")
+    def validate_safety_invariants(self) -> Settings:
+        if self.environment != "local" and self.auth_mode == "dev_bypass":
+            raise ValueError("auth_mode='dev_bypass' is permitted only when environment='local'.")
+        forbidden_models = ("videointelligence", "gemini-2.5-flash")
+        for candidate in (self.gemini_model, self.gemini_fallback_model):
+            lower = candidate.lower()
+            if any(bad in lower for bad in forbidden_models):
+                raise ValueError(f"Deprecated model '{candidate}' is forbidden in V3.")
+        return self
+
+
+def get_settings() -> Settings:
+    """Return a validated Settings instance."""
+    return Settings()

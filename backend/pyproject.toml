@@ -1,19 +1,25 @@
 [project]
-name = "backend"
-version = "0.1.0"
-description = "Add your description here"
+name = "smart-cropping-backend"
+version = "3.0.0"
+description = "Smart-Cropping Engine V3 Control Plane and Media/AI Worker Plane"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi>=0.129.1",
+    "fastapi>=0.129.0",
+    "google-auth>=2.38.0",
+    "google-cloud-speech>=2.31.0",
     "google-cloud-storage>=3.9.0",
-    "google-cloud-videointelligence>=2.18.0",
     "google-genai>=1.64.0",
-    "pydantic>=2.12.5",
-    "python-multipart>=0.0.22",
-    "sqlalchemy>=2.0.46",
+    "mediapipe>=0.10.21",
+    "numpy>=2.2.0",
+    "opencv-python-headless>=4.11.0",
+    "pillow>=11.1.0",
+    "pydantic>=2.12.0",
+    "pydantic-settings>=2.8.0",
+    "python-dotenv>=1.0.1",
+    "scenedetect>=0.6.5",
+    "scipy>=1.15.0",
     "uvicorn[standard]>=0.41.0",
-    "websockets>=13.0,<15.1.0",
 ]
 
 [[tool.uv.index]]
@@ -22,33 +28,53 @@ default = true
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.1",
+    "mypy>=1.15.0",
     "pre-commit>=4.5.1",
+    "pytest>=8.3.5",
+    "pytest-asyncio>=0.25.3",
     "ruff>=0.15.2",
 ]
 
 [tool.ruff]
-line-length = 120
+line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint]
-select = [
-    "E",  # pycodestyle errors
-    "W",  # pycodestyle warnings
-    "F",  # pyflakes
-    "I",  # isort
-    "C",  # flake8-comprehensions
-    "B",  # flake8-bugbear
-    "UP", # pyupgrade
-]
-ignore = [
-    "E402", # module level import not at top of file
-    "C901", # too complex
-    "B904", # raise ... from err
-    "E501", # line too long
-]
+select = ["E", "W", "F", "I", "C4", "B", "UP", "SIM", "S", "ASYNC"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S105", "S106", "S603", "S607"]
 
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
-skip-magic-trailing-comma = false
-line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = [
+    "cv2.*",
+    "mediapipe.*",
+    "scenedetect.*",
+    "scipy.*",
+    "google.cloud.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "unit: fast pure-Python tests with zero cloud or ffmpeg dependencies",
+    "api: FastAPI contract and security tests",
+    "media: live FFmpeg synthetic golden suite",
+]
