@@ -1,18 +1,33 @@
 import type { ReactNode } from "react";
-import { Sidebar } from "./Sidebar";
+import { Outlet, useMatch } from "react-router-dom";
+import { ToastRegion } from "@/components/common/ToastRegion";
+import { Sidebar } from "@/components/layout/Sidebar";
+import { cn } from "@/lib/utils";
 
-export function AppLayout({ children }: { children: ReactNode }) {
-	return (
-		<div className="min-h-screen bg-background text-foreground flex">
-			<Sidebar />
-			<main className="flex-1 flex flex-col relative bg-black/40 overflow-hidden">
-				{/* Subtle background glow */}
-				<div className="absolute top-0 left-1/2 -translate-x-1/2 w-[800px] h-[400px] bg-indigo-500/5 blur-[120px] rounded-full pointer-events-none" />
+export function AppLayout({ children }: { children?: ReactNode }) {
+  const isStudioRoute = Boolean(useMatch("/job/:jobId"));
 
-				<div className="flex-1 overflow-y-auto px-6 py-8 md:px-10 z-10 relative custom-scrollbar">
-					{children}
-				</div>
-			</main>
-		</div>
-	);
+  return (
+    <div
+      className={cn(
+        "flex flex-col bg-bg text-fg md:flex-row",
+        isStudioRoute ? "h-dvh overflow-hidden" : "min-h-dvh",
+      )}
+    >
+      <Sidebar compact={isStudioRoute} />
+
+      <main
+        className={cn(
+          "flex min-w-0 flex-1 flex-col bg-bg",
+          isStudioRoute
+            ? "min-h-0 overflow-hidden"
+            : "overflow-y-auto px-4 py-6 sm:px-6 lg:px-8 custom-scrollbar",
+        )}
+      >
+        {children ?? <Outlet />}
+      </main>
+
+      <ToastRegion />
+    </div>
+  );
 }
