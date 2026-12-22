@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Typed runtime configuration for Smart-Cropping Engine V3."""
+    """Typed runtime configuration for Smart-Cropping Engine V3 (Option B)."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     environment: Literal["local", "staging", "prod"] = "local"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    # Database (SQLite WAL locally; Cloud SQL PostgreSQL in staging/prod)
+    database_url: str = "sqlite+aiosqlite:///./smart_crop_local.db"
+
     # GCP Infrastructure (live project defaults)
     gcp_project: str = "fsa-smart-crop"
     gcp_region: str = "europe-west1"
@@ -26,22 +29,27 @@ class Settings(BaseSettings):
     raw_bucket: str = "fsa-smart-crop"
     artifacts_bucket: str = "fsa-smart-crop"
     outputs_bucket: str = "fsa-smart-crop"
-    signer_service_account_email: str | None = None
+    signing_service_account_email: str = ""
 
-    # Vertex AI & Speech-to-Text V2 (Dec 2026 1P Stack)
+    # Cloud Workflows
+    analysis_workflow_name: str = "analysis-workflow"
+    render_workflow_name: str = "render-workflow"
+    workflow_mode: Literal["cloud_workflows", "local_subprocess"] = "local_subprocess"
+
+    # Vertex AI (Dec 2026 1P Stack — Option B Native Video Understanding)
     gemini_model: str = "gemini-4-hydrogen"
     gemini_fallback_model: str = "gemini-3.8-flash"
-    stt_model: str = "chirp_3"
-    stt_location: str = "eu"
 
     # Security & Quotas
     auth_mode: Literal["iap", "oidc", "dev_bypass"] = "dev_bypass"
-    oidc_issuer: str | None = None
-    oidc_audience: str | None = None
+    iap_audience: str = ""
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
     allowed_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
-    max_upload_bytes: int = 10 * 1024 * 1024 * 1024  # 10 GiB
+    max_upload_bytes: int = 10 * 1024**3  # 10 GiB
     max_duration_sec: int = 4 * 3600
     max_active_jobs_per_tenant: int = 5
+    rate_limit_rpm: int = 120
     signed_url_ttl_minutes: int = 15
     upload_url_ttl_minutes: int = 60
 
@@ -60,8 +68,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_safety_invariants(self) -> Settings:
-        if self.environment != "local" and self.auth_mode == "dev_bypass":
-            raise ValueError("auth_mode='dev_bypass' is permitted only when environment='local'.")
+        if self.environment != "local":
+            if self.auth_mode == "dev_bypass":
+                raise ValueError(
+                    "auth_mode='dev_bypass' is permitted only when environment='local'."
+                )
+            if self.auth_mode == "iap" and not self.iap_audience.strip():
+                raise ValueError("iap_audience is required when auth_mode='iap' outside local.")
+            if self.auth_mode == "oidc" and not self.oidc_audience.strip():
+                raise ValueError("oidc_audience is required when auth_mode='oidc' outside local.")
+
         forbidden_models = ("videointelligence", "gemini-2.5-flash")
         for candidate in (self.gemini_model, self.gemini_fallback_model):
             lower = candidate.lower()

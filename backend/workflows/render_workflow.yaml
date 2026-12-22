@@ -1,0 +1,120 @@
+# Smart-Cropping Engine V3 — Phase 2 Render Workflow (Air Gap Single-Task Fast Path vs Map-Reduce)
+# Executes purely from persisted track_registry.json + edl_v{N}.json with $0 AI re-analysis cost.
+# Clips <= 600s use single-task render-single; clips > 600s use --tasks=N shot-aligned render-map + lossless render-reduce.
+
+main:
+  params: [args]
+  steps:
+    - init:
+        assign:
+          - project: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+          - region: ${default(map.get(args, "region"), sys.get_env("GOOGLE_CLOUD_LOCATION"))}
+          - job_id: ${args.job_id}
+          - render_run_id: ${args.render_run_id}
+          - edl_version: ${string(args.edl_version)}
+          - source_gcs_uri: ${args.source_gcs_uri}
+          - output_gcs_uri: ${args.output_gcs_uri}
+          - duration_sec: ${args.duration_sec}
+          - task_count: ${default(map.get(args, "task_count"), 1)}
+          - render_map_job: ${default(map.get(args, "render_map_job"), "stage3-4-render-map")}
+          - render_reduce_job: ${default(map.get(args, "render_reduce_job"), "stage4-render-reduce")}
+    - execute_render:
+        try:
+          steps:
+            - route_topology:
+                switch:
+                  - condition: ${duration_sec <= 600}
+                    next: run_fast_path
+                next: run_map_phase
+            - run_fast_path:
+                call: googleapis.run.v2.projects.locations.jobs.run
+                args:
+                  name: ${"projects/" + project + "/locations/" + region + "/jobs/" + render_map_job}
+                  body:
+                    overrides:
+                      taskCount: 1
+                      containerOverrides:
+                        - args:
+                            - "-m"
+                            - "worker.cli"
+                            - "render-single"
+                            - "--job-id"
+                            - ${job_id}
+                            - "--render-run-id"
+                            - ${render_run_id}
+                            - "--edl-version"
+                            - ${edl_version}
+                            - "--input"
+                            - ${source_gcs_uri}
+                            - "--output-gcs-uri"
+                            - ${output_gcs_uri}
+                            - "--from-gcs"
+                result: fast_exec
+                next: finish
+            - run_map_phase:
+                call: googleapis.run.v2.projects.locations.jobs.run
+                args:
+                  name: ${"projects/" + project + "/locations/" + region + "/jobs/" + render_map_job}
+                  body:
+                    overrides:
+                      taskCount: ${task_count}
+                      containerOverrides:
+                        - args:
+                            - "-m"
+                            - "worker.cli"
+                            - "render-map"
+                            - "--job-id"
+                            - ${job_id}
+                            - "--render-run-id"
+                            - ${render_run_id}
+                            - "--edl-version"
+                            - ${edl_version}
+                            - "--input"
+                            - ${source_gcs_uri}
+                            - "--from-gcs"
+                            - "--upload-gcs"
+                result: map_exec
+            - run_reduce_phase:
+                call: googleapis.run.v2.projects.locations.jobs.run
+                args:
+                  name: ${"projects/" + project + "/locations/" + region + "/jobs/" + render_reduce_job}
+                  body:
+                    overrides:
+                      taskCount: 1
+                      containerOverrides:
+                        - args:
+                            - "-m"
+                            - "worker.cli"
+                            - "render-reduce"
+                            - "--job-id"
+                            - ${job_id}
+                            - "--render-run-id"
+                            - ${render_run_id}
+                            - "--edl-version"
+                            - ${edl_version}
+                            - "--input"
+                            - ${source_gcs_uri}
+                            - "--output-gcs-uri"
+                            - ${output_gcs_uri}
+                            - "--from-gcs"
+                result: reduce_exec
+            - finish:
+                return:
+                  job_id: ${job_id}
+                  render_run_id: ${render_run_id}
+                  status: "COMPLETED"
+                  output_gcs_uri: ${output_gcs_uri}
+        except:
+          as: err
+          steps:
+            - log_failure:
+                call: sys.log
+                args:
+                  severity: "ERROR"
+                  json:
+                    workflow: "render-workflow"
+                    job_id: ${job_id}
+                    render_run_id: ${render_run_id}
+                    error: ${err}
+            - fail_workflow:
+                raise: ${err}

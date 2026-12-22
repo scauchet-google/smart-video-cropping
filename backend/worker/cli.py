@@ -9,7 +9,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from google.cloud import storage  # type: ignore[attr-defined]
+import google.cloud.storage as storage
 
 from app.core.config import Settings, get_settings
 from app.models.contracts import (
@@ -17,7 +17,6 @@ from app.models.contracts import (
     FramingPlan,
     MediaManifest,
     SmoothingPreset,
-    SpeakerTurn,
     TargetAspect,
     TrackRegistry,
 )
@@ -148,6 +147,7 @@ def _artifact_root(work_dir: Path, job_id: str) -> Path:
 
 def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage0_probe import run_stage0
+    from worker.stages.stage2_video_director import run_gemini_video_director
     from worker.stages.stage3_camera import solve_framing_plan
     from worker.stages.stage4_compositor import concat_and_mux_audio, render_video
 
@@ -158,7 +158,6 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
     preset = ContentPreset(args.preset)
     smoothing = SmoothingPreset(args.smoothing)
     aspect = TargetAspect(args.aspect)
-    engine: str = args.engine
     job_id = sanitize_identifier(args.job_id, "job_id")
 
     with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
@@ -169,61 +168,24 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
             manifest.model_dump_json(indent=2), encoding="utf-8"
         )
 
-        if engine == "gemini-video":
-            from worker.stages.stage2_video_director import run_gemini_video_director
-
-            logger.info(
-                "Stage 2 (gemini-video): running native video director (skip_ai=%s)",
-                args.skip_ai,
-            )
-            registry, plan = run_gemini_video_director(
-                input_path,
-                manifest,
-                settings,
-                source_gcs_uri=args.source_gcs_uri,
-                preset=preset,
-                smoothing=smoothing,
-                target_aspect=aspect,
-                fps=args.video_fps,
-                skip_ai=args.skip_ai,
-            )
-            safe_resolve_path(work_dir, "track_registry.json").write_text(
-                registry.model_dump_json(indent=2), encoding="utf-8"
-            )
-        else:
-            from worker.stages.stage1_perception import extract_track_registry
-            from worker.stages.stage2_director import run_stage2_director
-
-            logger.info(
-                "Stage 1 (hybrid): extracting track registry (%d shots)", len(manifest.shots)
-            )
-            registry = extract_track_registry(
-                input_path,
-                manifest,
-                speaker_turns=None,
-                model_cache_dir=safe_resolve_path(work_dir, "models"),
-                enable_mediapipe=not args.no_mediapipe,
-            )
-            safe_resolve_path(work_dir, "track_registry.json").write_text(
-                registry.model_dump_json(indent=2), encoding="utf-8"
-            )
-
-            logger.info(
-                "Stage 2 (hybrid): running SoM editorial director (skip_ai=%s)", args.skip_ai
-            )
-            plan = run_stage2_director(
-                input_path,
-                manifest,
-                registry,
-                settings,
-                work_dir=work_dir,
-                source_gcs_uri=args.source_gcs_uri,
-                preset=preset,
-                smoothing=smoothing,
-                target_aspect=aspect,
-                skip_ai=args.skip_ai,
-            )
-
+        logger.info(
+            "Stage 2 (gemini-4-hydrogen): running native video director (skip_ai=%s)",
+            args.skip_ai,
+        )
+        registry, plan = run_gemini_video_director(
+            input_path,
+            manifest,
+            settings,
+            source_gcs_uri=args.source_gcs_uri,
+            preset=preset,
+            smoothing=smoothing,
+            target_aspect=aspect,
+            fps=args.video_fps,
+            skip_ai=args.skip_ai,
+        )
+        safe_resolve_path(work_dir, "track_registry.json").write_text(
+            registry.model_dump_json(indent=2), encoding="utf-8"
+        )
         safe_resolve_path(work_dir, "edl_v1.json").write_text(
             plan.model_dump_json(indent=2), encoding="utf-8"
         )
@@ -270,7 +232,7 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
 
     summary = {
         "job_id": job_id,
-        "engine": engine,
+        "engine": "gemini-video",
         "output": str(output_path),
         "shots": len(manifest.shots),
         "tracks": len(registry.tracks),
@@ -281,11 +243,10 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def _cmd_stage0_1(args: argparse.Namespace, settings: Settings) -> int:
+def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage0_probe import run_stage0
 
     job_id = sanitize_identifier(args.job_id, "job_id")
-    engine: str = args.engine
     with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
         artifacts_dir = _artifact_root(work_dir, job_id)
         input_path = _stage_input_video(args.input, artifacts_dir, settings)
@@ -295,27 +256,6 @@ def _cmd_stage0_1(args: argparse.Namespace, settings: Settings) -> int:
         manifest_path = safe_resolve_path(artifacts_dir, "media_manifest.json")
         manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
-        audio_path: Path | None = None
-        registry_path: Path | None = None
-        if engine == "hybrid":
-            from worker.stages.stage1_perception import extract_track_registry
-            from worker.stages.stt_chirp import extract_audio_wav
-
-            if manifest.media.has_audio and args.extract_audio:
-                audio_path = extract_audio_wav(
-                    input_path, safe_resolve_path(artifacts_dir, "audio.wav")
-                )
-
-            registry = extract_track_registry(
-                input_path,
-                manifest,
-                speaker_turns=None,
-                model_cache_dir=safe_resolve_path(artifacts_dir, "models"),
-                enable_mediapipe=not args.no_mediapipe,
-            )
-            registry_path = safe_resolve_path(artifacts_dir, "track_registry.json")
-            registry_path.write_text(registry.model_dump_json(indent=2), encoding="utf-8")
-
         if args.upload_gcs:
             prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
             _upload_file_to_gcs(
@@ -324,31 +264,17 @@ def _cmd_stage0_1(args: argparse.Namespace, settings: Settings) -> int:
                 settings,
                 content_type="application/json",
             )
-            if registry_path is not None and registry_path.exists():
-                _upload_file_to_gcs(
-                    registry_path,
-                    f"{prefix}/track_registry.json",
-                    settings,
-                    content_type="application/json",
-                )
-            if audio_path is not None and audio_path.exists():
-                _upload_file_to_gcs(
-                    audio_path,
-                    f"{prefix}/audio.wav",
-                    settings,
-                    content_type="audio/wav",
-                )
     return 0
 
 
 def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
+    from worker.stages.stage2_video_director import run_gemini_video_director
     from worker.stages.stage3_camera import solve_framing_plan
 
     job_id = sanitize_identifier(args.job_id, "job_id")
     preset = ContentPreset(args.preset)
     smoothing = SmoothingPreset(args.smoothing)
     aspect = TargetAspect(args.aspect)
-    engine: str = args.engine
 
     with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
         artifacts_dir = _artifact_root(work_dir, job_id)
@@ -366,62 +292,31 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
             ).read_text(encoding="utf-8")
         )
 
+        registry, plan = run_gemini_video_director(
+            input_path,
+            manifest,
+            settings,
+            source_gcs_uri=args.source_gcs_uri,
+            preset=preset,
+            smoothing=smoothing,
+            target_aspect=aspect,
+            fps=args.video_fps,
+            skip_ai=args.skip_ai,
+        )
         registry_path = safe_resolve_path(artifacts_dir, "track_registry.json")
-        if engine == "gemini-video":
-            from worker.stages.stage2_video_director import run_gemini_video_director
-
-            registry, plan = run_gemini_video_director(
-                input_path,
-                manifest,
-                settings,
-                source_gcs_uri=args.source_gcs_uri,
-                preset=preset,
-                smoothing=smoothing,
-                target_aspect=aspect,
-                fps=args.video_fps,
-                skip_ai=args.skip_ai,
-            )
-            registry_path.write_text(registry.model_dump_json(indent=2), encoding="utf-8")
-        else:
-            from worker.stages.stage2_director import run_stage2_director
-            from worker.stages.stt_chirp import diarize_audio_gcs
-
-            registry_spec = f"{gcs_prefix}/track_registry.json" if args.from_gcs else registry_path
-            registry = TrackRegistry.model_validate_json(
-                _download_json_if_gcs(
-                    registry_spec, artifacts_dir, "track_registry.json", settings
-                ).read_text(encoding="utf-8")
-            )
-
-            if args.diarize_gcs_uri and manifest.media.has_audio:
-                turns: list[SpeakerTurn] = diarize_audio_gcs(args.diarize_gcs_uri, settings)
-                registry = registry.model_copy(update={"transcript_segments": turns})
-
-            plan = run_stage2_director(
-                input_path,
-                manifest,
-                registry,
-                settings,
-                work_dir=artifacts_dir,
-                source_gcs_uri=args.source_gcs_uri,
-                preset=preset,
-                smoothing=smoothing,
-                target_aspect=aspect,
-                skip_ai=args.skip_ai,
-            )
+        registry_path.write_text(registry.model_dump_json(indent=2), encoding="utf-8")
 
         solved_plan = solve_framing_plan(manifest, registry, plan)
         edl_path = safe_resolve_path(artifacts_dir, f"edl_v{solved_plan.edl_version}.json")
         edl_path.write_text(solved_plan.model_dump_json(indent=2), encoding="utf-8")
 
         if args.upload_gcs:
-            if engine == "gemini-video":
-                _upload_file_to_gcs(
-                    registry_path,
-                    f"{gcs_prefix}/track_registry.json",
-                    settings,
-                    content_type="application/json",
-                )
+            _upload_file_to_gcs(
+                registry_path,
+                f"{gcs_prefix}/track_registry.json",
+                settings,
+                content_type="application/json",
+            )
             _upload_file_to_gcs(
                 edl_path,
                 f"{gcs_prefix}/edl_v{solved_plan.edl_version}.json",
@@ -454,11 +349,10 @@ def _load_render_inputs(
         if from_gcs
         else safe_resolve_path(artifacts_dir, f"edl_v{edl_version}.json")
     )
-    manifest = MediaManifest.model_validate_json(
-        _download_json_if_gcs(
-            manifest_src, artifacts_dir, "media_manifest.json", settings
-        ).read_text(encoding="utf-8")
+    manifest_file = _download_json_if_gcs(
+        manifest_src, artifacts_dir, "media_manifest.json", settings
     )
+    manifest = MediaManifest.model_validate_json(manifest_file.read_text(encoding="utf-8"))
     registry = TrackRegistry.model_validate_json(
         _download_json_if_gcs(
             registry_src, artifacts_dir, "track_registry.json", settings
@@ -638,15 +532,15 @@ def _cmd_render_reduce(args: argparse.Namespace, settings: Settings) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartcrop-worker",
-        description="Smart-Cropping Engine V3 Media & AI Worker CLI",
+        description="Smart-Cropping Engine V3 Media & AI Worker CLI (Option B)",
     )
     parser.add_argument(
         "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # 1. Local end-to-end Milestone 1 CLI
-    p_local = subparsers.add_parser("run-local", help="Run full Stages 0-4 locally")
+    # 1. Local end-to-end CLI
+    p_local = subparsers.add_parser("run-local", help="Run full Option B pipeline locally")
     p_local.add_argument("--input", required=True, help="Local source video path")
     p_local.add_argument("--output", required=True, help="Output MP4 path")
     p_local.add_argument(
@@ -665,49 +559,32 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[a.value for a in TargetAspect],
     )
     p_local.add_argument(
-        "--engine",
-        default="gemini-video",
-        choices=["gemini-video", "hybrid"],
-        help="Analysis engine: gemini-video (default, Option B) or hybrid (Option A)",
-    )
-    p_local.add_argument(
         "--video-fps",
         type=float,
         default=None,
-        help="Optional native video sampling FPS override for gemini-video engine",
+        help="Optional native video sampling FPS override",
     )
-    p_local.add_argument("--skip-ai", action="store_true", help="Use deterministic director")
-    p_local.add_argument("--no-mediapipe", action="store_true", help="Disable MediaPipe tracker")
+    p_local.add_argument("--skip-ai", action="store_true", help="Use deterministic fallback")
     p_local.add_argument("--work-dir", default=None, help="Optional scratch/artifact directory")
     p_local.add_argument("--job-id", default="local-run", help="Job identifier")
     p_local.add_argument(
-        "--source-gcs-uri", default=None, help="Optional gs:// URI for video escalation"
+        "--source-gcs-uri", default=None, help="Optional gs:// URI for direct Gemini video input"
     )
 
-    # 2. Cloud Run Job: stage0-1
-    p_s01 = subparsers.add_parser("stage0-1", help="Run Stage 0 probe (+ Stage 1 in hybrid mode)")
-    p_s01.add_argument("--job-id", required=True)
-    p_s01.add_argument("--input", required=True, help="Local path or gs:// source URI")
-    p_s01.add_argument("--work-dir", default=None)
-    p_s01.add_argument(
-        "--engine",
-        default="gemini-video",
-        choices=["gemini-video", "hybrid"],
-    )
-    p_s01.add_argument("--no-mediapipe", action="store_true")
-    p_s01.add_argument("--extract-audio", action="store_true")
-    p_s01.add_argument("--upload-gcs", action="store_true")
+    # 2. Cloud Run Job: stage0
+    p_s0 = subparsers.add_parser("stage0", help="Run Stage 0 probe, PySceneDetect, and cropdetect")
+    p_s0.add_argument("--job-id", required=True)
+    p_s0.add_argument("--input", required=True, help="Local path or gs:// source URI")
+    p_s0.add_argument("--work-dir", default=None)
+    p_s0.add_argument("--upload-gcs", action="store_true")
 
     # 3. Cloud Run Job: stage2
-    p_s2 = subparsers.add_parser("stage2", help="Run Stage 2 Gemini Director + preview solve")
+    p_s2 = subparsers.add_parser(
+        "stage2", help="Run Stage 2 Gemini 4 Hydrogen Video Director + Stage 3 preview solve"
+    )
     p_s2.add_argument("--job-id", required=True)
     p_s2.add_argument("--input", required=True)
     p_s2.add_argument("--work-dir", default=None)
-    p_s2.add_argument(
-        "--engine",
-        default="gemini-video",
-        choices=["gemini-video", "hybrid"],
-    )
     p_s2.add_argument("--video-fps", type=float, default=None)
     p_s2.add_argument(
         "--preset",
@@ -725,7 +602,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[a.value for a in TargetAspect],
     )
     p_s2.add_argument("--source-gcs-uri", default=None)
-    p_s2.add_argument("--diarize-gcs-uri", default=None)
     p_s2.add_argument("--skip-ai", action="store_true")
     p_s2.add_argument("--from-gcs", action="store_true")
     p_s2.add_argument("--upload-gcs", action="store_true")
@@ -773,7 +649,7 @@ def main(argv: Sequence[str] | None = None, settings: Settings | None = None) ->
 
     dispatch = {
         "run-local": _cmd_run_local,
-        "stage0-1": _cmd_stage0_1,
+        "stage0": _cmd_stage0,
         "stage2": _cmd_stage2,
         "render-single": _cmd_render_single,
         "render-map": _cmd_render_map,

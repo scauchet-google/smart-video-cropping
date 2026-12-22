@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -95,6 +97,11 @@ class TrackKind(StrEnum):
     PERSON = "PERSON"
     OBJECT = "OBJECT"
     GROUNDED_ROI = "GROUNDED_ROI"
+
+
+class SourceType(StrEnum):
+    UPLOAD = "UPLOAD"
+    DEMO = "DEMO"
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +271,7 @@ class MediaManifest(StrictModel):
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 — TrackRegistry (Immutable Air Gap)
+# Air Gap TrackRegistry (artifacts/{job_id}/track_registry.json)
 # ---------------------------------------------------------------------------
 
 
@@ -431,3 +438,235 @@ class DirectorChapterOutput(StrictModel):
 
     chapter_index: int = Field(ge=0)
     segments: list[DirectorSegmentOutput] = Field(min_length=1)
+
+
+# ---------------------------------------------------------------------------
+# Control Plane REST & SSE DTOs (02_global_tdd.md §5.6 & 04_frontend_spec.md §5.2)
+# ---------------------------------------------------------------------------
+
+ALLOWED_UPLOAD_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "video/mp4",
+        "video/quicktime",
+        "video/webm",
+        "video/x-matroska",
+    }
+)
+
+
+class DemoItem(StrictModel):
+    demo_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    archetype: str = Field(min_length=1)
+    duration_sec: float = Field(ge=0.0)
+    est_seconds: float = Field(ge=0.0)
+    thumbnail_url: str | None = None
+
+
+class DemoListResponse(StrictModel):
+    demos: list[DemoItem]
+
+
+class CreateJobRequest(StrictModel):
+    """Request payload for POST /api/v1/jobs (never accepts raw gs:// or http:// URLs)."""
+
+    source_type: SourceType
+    title: str = Field(min_length=1, max_length=200)
+    filename: str | None = Field(default=None, min_length=1, max_length=255)
+    content_type: str | None = None
+    size_bytes: int | None = Field(default=None, gt=0)
+    demo_id: str | None = Field(default=None, min_length=1, max_length=64)
+    content_preset: ContentPreset = ContentPreset.AUTO_DIRECTOR
+    smoothing_preset: SmoothingPreset = SmoothingPreset.CINEMATIC
+    wide_fallback: WideFallback = WideFallback.FIT_WIDTH_BLUR_PAD
+    target_aspect: TargetAspect = TargetAspect.PORTRAIT_9_16
+    billing_tier: BillingTier = BillingTier.INTERACTIVE
+
+    @model_validator(mode="after")
+    def validate_source_fields(self) -> CreateJobRequest:
+        if self.source_type == SourceType.UPLOAD:
+            if not self.filename or not self.content_type or self.size_bytes is None:
+                raise ValueError(
+                    "UPLOAD jobs require filename, content_type, and positive size_bytes."
+                )
+            if self.content_type not in ALLOWED_UPLOAD_MIME_TYPES:
+                raise ValueError(f"Unsupported content_type: {self.content_type!r}")
+            if self.demo_id is not None:
+                raise ValueError("demo_id must be omitted when source_type is UPLOAD.")
+        elif not self.demo_id:
+            raise ValueError("DEMO jobs require demo_id.")
+        return self
+
+
+class CreateJobResponse(StrictModel):
+    job_id: str
+    status: JobStatus
+    upload_url: str | None = None
+    upload_headers: dict[str, str] | None = None
+    expires_at: datetime | None = None
+
+
+class UploadCompleteRequest(StrictModel):
+    """Empty strict body for POST /api/v1/jobs/{job_id}/upload-complete."""
+
+
+class RenderRunSummary(StrictModel):
+    id: str
+    edl_version: int = Field(ge=1)
+    target_aspect: TargetAspect
+    smoothing_preset: SmoothingPreset
+    status: Literal["QUEUED_RENDER", "RENDERING", "COMPLETED", "FAILED", "CANCELLED"]
+    task_count: int = Field(default=1, ge=1)
+    output_bytes: int | None = Field(default=None, ge=0)
+    codec_summary: dict[str, Any] = Field(default_factory=dict)
+    duration_ms: int | None = Field(default=None, ge=0)
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class JobErrorDetail(StrictModel):
+    code: str
+    message: str
+    stage: str | None = None
+
+
+class CostMetrics(StrictModel):
+    prompt_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    compute_vcpu_sec: float = Field(default=0.0, ge=0.0)
+    estimated_usd: float = Field(default=0.0, ge=0.0)
+    model: str | None = None
+
+
+class JobSummary(StrictModel):
+    job_id: str
+    title: str
+    status: JobStatus
+    content_preset: ContentPreset
+    smoothing_preset: SmoothingPreset
+    wide_fallback: WideFallback
+    target_aspect: TargetAspect
+    billing_tier: BillingTier
+    duration_sec: float | None = Field(default=None, ge=0.0)
+    active_edl_version: int = Field(ge=0)
+    progress_pct: int = Field(ge=0, le=100)
+    thumbnail_url: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class JobListResponse(StrictModel):
+    items: list[JobSummary]
+    next_cursor: str | None = None
+
+
+class JobDetail(StrictModel):
+    job_id: str
+    title: str
+    status: JobStatus
+    content_preset: ContentPreset
+    smoothing_preset: SmoothingPreset
+    wide_fallback: WideFallback
+    target_aspect: TargetAspect
+    billing_tier: BillingTier
+    progress_pct: int = Field(ge=0, le=100)
+    checkpoint_stage: str | None = None
+    active_edl_version: int = Field(ge=0)
+    latest_render_run: RenderRunSummary | None = None
+    last_good_render_run: RenderRunSummary | None = None
+    cost_metrics: CostMetrics = Field(default_factory=CostMetrics)
+    error: JobErrorDetail | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class EdlShotPatch(StrictModel):
+    """Editable framing fields for PUT /api/v1/jobs/{job_id}/edl (no video_url/paths)."""
+
+    segment_id: str = Field(min_length=1)
+    shot_id: str = Field(min_length=1)
+    start_frame: int = Field(ge=0)
+    end_frame: int = Field(gt=0)
+    start_time: float = Field(ge=0.0)
+    end_time: float = Field(gt=0.0)
+    framing_mode: FramingMode
+    smoothing_preset: SmoothingPreset = SmoothingPreset.CINEMATIC
+    primary_track_id: int | None = None
+    secondary_track_id: int | None = None
+    grounded_roi: NormalizedBox | None = None
+    manual_keyframes: list[ManualCropKeyframe] = Field(default_factory=list)
+    blur_intensity: float = Field(default=0.7, ge=0.0, le=1.0)
+    protected_text_boxes: list[NormalizedBox] = Field(default_factory=list)
+    reviewed: bool = False
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> EdlShotPatch:
+        if self.end_frame <= self.start_frame:
+            raise ValueError("end_frame must be strictly greater than start_frame.")
+        if self.end_time <= self.start_time:
+            raise ValueError("end_time must be strictly greater than start_time.")
+        if self.framing_mode == FramingMode.MANUAL_CROP and not self.manual_keyframes:
+            raise ValueError("MANUAL_CROP requires at least one ManualCropKeyframe.")
+        if self.framing_mode == FramingMode.SPLIT_SCREEN_2UP:
+            if self.primary_track_id is None or self.secondary_track_id is None:
+                raise ValueError(
+                    "SPLIT_SCREEN_2UP requires both primary_track_id and secondary_track_id."
+                )
+            if self.primary_track_id == self.secondary_track_id:
+                raise ValueError(
+                    "SPLIT_SCREEN_2UP requires distinct primary_track_id and secondary_track_id."
+                )
+        return self
+
+
+class EdlUpdateRequest(StrictModel):
+    """Strict payload for PUT /api/v1/jobs/{job_id}/edl (extra='forbid')."""
+
+    smoothing_preset: SmoothingPreset
+    wide_fallback: WideFallback
+    target_aspect: TargetAspect = TargetAspect.PORTRAIT_9_16
+    segments: list[EdlShotPatch] = Field(min_length=1)
+
+
+class EdlResponse(StrictModel):
+    edl: FramingPlan
+    track_summaries: list[Track]
+    media_profile: MediaProfile
+    signed_source_url: str
+    signed_thumbnails: dict[str, str] = Field(default_factory=dict)
+    expires_at: datetime
+
+
+class RenderTriggerRequest(StrictModel):
+    edl_version: int = Field(ge=1)
+    target_aspect: TargetAspect = TargetAspect.PORTRAIT_9_16
+    smoothing_preset: SmoothingPreset = SmoothingPreset.CINEMATIC
+
+
+class RenderTriggerResponse(StrictModel):
+    render_run_id: str
+    status: JobStatus = JobStatus.QUEUED_RENDER
+
+
+class DownloadResponse(StrictModel):
+    playback_url: str
+    download_url: str
+    filename: str
+    bytes: int = Field(ge=0)
+    codec_summary: dict[str, Any] = Field(default_factory=dict)
+    expires_at: datetime
+
+
+class JobEventPayload(StrictModel):
+    seq: int = Field(ge=1)
+    job_id: str
+    event_type: Literal["job_status", "stage_progress", "job_error"]
+    status: JobStatus
+    stage: str
+    progress_pct: int = Field(ge=0, le=100)
+    message: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
