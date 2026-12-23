@@ -1,0 +1,247 @@
+import {
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  Pause,
+  Play,
+  Repeat,
+  Shield,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { cn } from "@/lib/utils";
+import { formatTimecode } from "@/lib/videoSync";
+
+const PLAYBACK_RATES = [0.5, 1, 2] as const;
+
+export interface TransportBarProps {
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  hasAudio: boolean;
+  muted: boolean;
+  volume: number;
+  playbackRate: number;
+  loopShot: boolean;
+  showSafeZones: boolean;
+  showTracks: boolean;
+  onTogglePlay: () => void;
+  onSeek: (timeSec: number) => void;
+  onStepFrame: (deltaFrames: number) => void;
+  onStepShot: (deltaShots: number) => void;
+  onToggleMute: () => void;
+  onVolumeChange: (volume: number) => void;
+  onRateChange: (rate: number) => void;
+  onToggleLoopShot: () => void;
+  onToggleSafeZones: () => void;
+  onToggleTracks: () => void;
+}
+
+export function TransportBar({
+  isPlaying,
+  currentTime,
+  duration,
+  hasAudio,
+  muted,
+  volume,
+  playbackRate,
+  loopShot,
+  showSafeZones,
+  showTracks,
+  onTogglePlay,
+  onSeek,
+  onStepFrame,
+  onStepShot,
+  onToggleMute,
+  onVolumeChange,
+  onRateChange,
+  onToggleLoopShot,
+  onToggleSafeZones,
+  onToggleTracks,
+}: TransportBarProps) {
+  const safeDuration = duration > 0 ? duration : 1;
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface px-3 py-2 shrink-0">
+      {/* Playback Controls */}
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() => onStepShot(-1)}
+          aria-label="Previous shot"
+          title="Previous shot (Up)"
+          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onStepFrame(-1)}
+          aria-label="Previous frame"
+          title="Previous frame (Left)"
+          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={onTogglePlay}
+          aria-label={isPlaying ? "Pause" : "Play"}
+          title="Play / Pause (Space)"
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          {isPlaying ? (
+            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Play className="h-3.5 w-3.5 translate-x-[0.5px]" aria-hidden="true" />
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => onStepFrame(1)}
+          aria-label="Next frame"
+          title="Next frame (Right)"
+          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onStepShot(1)}
+          aria-label="Next shot"
+          title="Next shot (Down)"
+          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Timecode & Native Scrubber */}
+      <div className="flex flex-1 items-center gap-2.5 min-w-[180px]">
+        <span className="font-mono text-xs tabular-nums text-fg shrink-0">
+          {formatTimecode(currentTime)}
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={safeDuration}
+          step={0.01}
+          value={Math.min(currentTime, safeDuration)}
+          aria-label="Video timeline position"
+          aria-valuetext={`${formatTimecode(currentTime)} of ${formatTimecode(duration)}`}
+          onChange={(e) => onSeek(Number.parseFloat(e.target.value))}
+          className="flex-1 h-1.5"
+        />
+        <span className="font-mono text-xs tabular-nums text-fg-muted shrink-0">
+          {formatTimecode(duration)}
+        </span>
+      </div>
+
+      {/* Speed Selector */}
+      <fieldset className="flex items-center rounded-md border border-border-strong bg-bg p-0.5 m-0">
+        <legend className="sr-only">Playback speed</legend>
+        {PLAYBACK_RATES.map((rate) => (
+          <button
+            key={rate}
+            type="button"
+            onClick={() => onRateChange(rate)}
+            aria-pressed={playbackRate === rate}
+            className={cn(
+              "rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
+              playbackRate === rate ? "bg-surface-elevated text-fg" : "text-fg-muted hover:text-fg",
+            )}
+          >
+            {rate}x
+          </button>
+        ))}
+      </fieldset>
+
+      {/* Audio Mute & Native Volume Slider */}
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          disabled={!hasAudio}
+          onClick={onToggleMute}
+          aria-label={!hasAudio ? "No audio track" : muted ? "Unmute audio" : "Mute audio"}
+          title={!hasAudio ? "No audio track" : muted ? "Unmute (M)" : "Mute (M)"}
+          className={cn(
+            "rounded-md p-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+            !hasAudio
+              ? "text-fg-subtle cursor-not-allowed"
+              : muted
+                ? "text-fg-muted hover:bg-surface-elevated hover:text-fg"
+                : "text-fg bg-surface-elevated",
+          )}
+        >
+          {!hasAudio || muted || volume === 0 ? (
+            <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.05}
+          disabled={!hasAudio}
+          value={!hasAudio || muted ? 0 : volume}
+          aria-label="Audio volume"
+          onChange={(e) => onVolumeChange(Number.parseFloat(e.target.value))}
+          className="w-16 h-1.5 disabled:opacity-40"
+        />
+      </div>
+
+      {/* Loop, Safe Zones & Tracks Toggles */}
+      <div className="flex items-center gap-1 border-l border-border pl-2">
+        <button
+          type="button"
+          onClick={onToggleLoopShot}
+          aria-pressed={loopShot}
+          title="Loop active shot"
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            loopShot
+              ? "border-accent bg-accent/15 text-fg"
+              : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
+          )}
+        >
+          <Repeat className="h-3 w-3" aria-hidden="true" />
+          Loop
+        </button>
+        <button
+          type="button"
+          onClick={onToggleSafeZones}
+          aria-pressed={showSafeZones}
+          title="Toggle TikTok / Reels / Shorts safe-zone guides"
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            showSafeZones
+              ? "border-status-warning/60 bg-status-warning/15 text-status-warning"
+              : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
+          )}
+        >
+          <Shield className="h-3 w-3" aria-hidden="true" />
+          Safe Zones
+        </button>
+        <button
+          type="button"
+          onClick={onToggleTracks}
+          aria-pressed={showTracks}
+          title="Toggle detected subject tracks overlay"
+          className={cn(
+            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            showTracks
+              ? "border-track-primary/60 bg-track-primary/15 text-track-primary"
+              : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
+          )}
+        >
+          <Eye className="h-3 w-3" aria-hidden="true" />
+          Tracks
+        </button>
+      </div>
+    </div>
+  );
+}

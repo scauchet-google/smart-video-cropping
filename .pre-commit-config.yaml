@@ -25,11 +25,12 @@ repos:
         require_serial: true
         files: ^backend/
 
-  # Frontend (JS/TS)
-  - repo: https://github.com/biomejs/pre-commit
-    rev: "v0.6.1"
+  # Frontend (JS/TS/CSS)
+  - repo: local
     hooks:
-      - id: biome-format
-        additional_dependencies: ["@biomejs/biome@1.9.4"]
-        files: ^frontend/
-        exclude: ^frontend/tsconfig.*\.json$
+      - id: biome-check
+        name: biome-check
+        entry: bash -c 'cd frontend && ./node_modules/.bin/biome check .'
+        language: system
+        pass_filenames: false
+        files: ^frontend/(src/|vite\.config\.ts|biome\.json)

@@ -78,3 +78,9 @@ output*.mp4
 out*.mp4
 dummy.mp4
 filter*.txt
+
+# Local dev runtime storage & SQLite WAL databases
+.local_data/
+*.db
+*.db-wal
+*.db-shm

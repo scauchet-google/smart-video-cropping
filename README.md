@@ -1,42 +1,130 @@
-# Smart-Cropping Engine V2
+# Smart-Cropping Engine V3
 
-Smart-Cropping Engine V2 is an intelligent, automated video cropping pipeline designed to dynamically reframe horizontal video content (e.g., 16:9) into vertical formats (e.g., 9:16) while keeping the primary subject in frame.
+Smart-Cropping Engine V3 converts 16:9 horizontal video into 9:16 vertical video. The system handles interviews, multi-speaker panels, sports, screen recordings, slides, text overlays, and long broadcast archives.
 
-This project is divided into two main components:
-- **Backend (Control Plane):** A FastAPI-based orchestration system that utilizes Google Cloud Video Intelligence API, Gemini 3.0, and FFmpeg to analyze, track, and render the newly framed videos.
-- **Frontend (User Interface):** A modern React application built with Vite, Tailwind CSS, and Radix UI that provides a dashboard for job submission, real-time status monitoring, human-in-the-loop auditing, and result comparison.
+## Architecture Overview
 
-## Architecture & Modules
+The platform separates AI analysis from final video rendering across a durable Air Gap (`track_registry.json` and versioned `edl_v{N}.json`). Editors inspect framing, override shots, and trigger new renders without repeating AI analysis.
 
-The cropping pipeline is executed in several distinct modules orchestrated by the backend:
+### Pipeline Stages
 
-1. **Module A (The Eyes) - Video Intelligence:** Analyzes the source video, performing temporal segmentation to detect camera shots and extracting bounding boxes for moving subjects across frames.
-2. **Module B (The Brain) - Gemini AI:** Evaluates Set-of-Marks (SoM) keyframes for each detected shot and intelligently maps the most contextually relevant subject track to follow.
-3. **Module C (The Touch) - Cinematic Math:** Applies smoothing algorithms (e.g., One Euro Filter) and cinematic constraints to generate fluid, natural camera movements for the crop window, avoiding jerky transitions.
-4. **Module D (The Hands) - FFmpeg:** Renders the final cropped video using the generated cinematic trajectory, applying local processing before uploading the result to Google Cloud Storage.
+1. **Stage 0 — Media Probe (`backend/worker/stages/stage0_probe.py`)**: Probes source streams with `ffprobe`, detects shot cuts with `PySceneDetect`, and measures active picture bounds with `cropdetect`.
+2. **Stage 2 — Video Director (`backend/worker/stages/stage2_video_director.py`)**: Sends video chapters and 4x3 midpoint reference grids to Vertex AI `gemini-4-hydrogen` (`response_json_schema`, fallback `gemini-3.8-flash`). The director emits semantic tracks and per-shot framing decisions across six modes (`TRACK_SUBJECT`, `SPEAKER_CUT`, `SPLIT_SCREEN_2UP`, `FIT_WIDTH_BLUR_PAD`, `STATIC_CENTER`, `MANUAL_CROP`).
+3. **Stage 3 — Camera Solver (`backend/worker/stages/stage3_camera.py`)**: Computes deterministic, shot-isolated trajectories in normalized `[0.0, 1.0]` space. The solver enforces cut resets, tripod-lock deadzones, face headroom, gaze nose-room, and active-picture clamping.
+4. **Stage 4 — FFmpeg Compositor (`backend/worker/stages/stage4_compositor.py`, `backend/worker/map_reduce.py`)**: Streams normalized frames through an OpenCV/NumPy compositor into `libx264` (`1080x1920`, `yuv420p`, BT.709, `+faststart`, synced AAC). Clips longer than 10 minutes use shot-aligned Map-Reduce rendering (`--tasks=N`).
+
+### Runtime Components
+
+- **Control Plane (`backend/app/`)**: Stateless FastAPI service that handles IAP `ES256` or OIDC `RS256` authentication, rate limits, and SQLAlchemy state (SQLite WAL or Cloud SQL PostgreSQL). It also signs GCS V4 URLs via IAM `signBlob` and streams Server-Sent Events (`Last-Event-ID`).
+- **Orchestration (`backend/workflows/`)**: Two Cloud Workflows definitions (`analysis_workflow.yaml` and `render_workflow.yaml`) run Cloud Run Jobs and keep idle audit cost at zero. Local mode uses `LocalSubprocessOrchestrator` and `LocalDiskStorageService`.
+- **Lunear Reframe Studio (`frontend/`)**: React 19, TypeScript 5.9, Vite 7, and Tailwind CSS 4 web application. It provides a Projects Dashboard (`/`), Guided Ingest (`/new`), and a Unified Reframe Studio (`/job/:jobId`).
 
 ## Repository Structure
 
 ```text
 smart-cropping/
-├── backend/       # FastAPI application, background workers, and AI integrations
-├── frontend/      # React + Vite application for human-in-the-loop auditing
-└── README.md      # This file
+├── README.md                              # Project overview and local quickstart
+├── docs/
+│   └── specs/
+│       ├── 01_user_stories.md             # MVP user stories and acceptance criteria
+│       ├── 02_global_tdd.md               # Global architecture, contracts, and TCO model
+│       ├── 03_backend_spec.md             # Control Plane, worker CLI, and security spec
+│       └── 04_frontend_spec.md            # Lunear Reframe Studio UI and state spec
+├── backend/
+│   ├── README.md                          # Backend setup, env vars, CLI, and deploy guide
+│   ├── Dockerfile                         # Multi-stage non-root Python 3.13 + FFmpeg image
+│   ├── pyproject.toml                     # Python dependencies, Ruff, Mypy, and Pytest config
+│   ├── app/                               # FastAPI Control Plane, auth, DB, and storage adapters
+│   ├── worker/                            # Media/AI stages (0, 2, 3, 4), Map-Reduce, and DB reporter
+│   ├── workflows/                         # Cloud Workflows YAML definitions
+│   └── tests/                             # Unit, API contract, security, E2E, and FFmpeg golden suites
+└── frontend/
+    ├── README.md                          # Frontend setup, scripts, routes, and architecture
+    ├── package.json                       # React 19, Vite 7, Tailwind 4, Biome, and Vitest config
+    ├── vite.config.ts                     # Dev proxy and allowedHosts configuration
+    └── src/                               # Pages, Studio canvases, Zustand store, and Vitest tests
 ```
 
-## Getting Started
-
-To get started with development or deployment, please refer to the specific documentation for each component:
+## Documentation
 
 - [Backend Documentation](./backend/README.md)
 - [Frontend Documentation](./frontend/README.md)
+- [User Stories Specification](./docs/specs/01_user_stories.md)
+- [Global Technical Design Document](./docs/specs/02_global_tdd.md)
+- [Backend Specification](./docs/specs/03_backend_spec.md)
+- [Frontend Specification](./docs/specs/04_frontend_spec.md)
 
 ## Prerequisites
 
-- **Google Cloud Platform:** The backend relies heavily on Google Cloud services (Cloud Storage, Video Intelligence API, Vertex AI/Gemini). You will need a Google Cloud Project with the appropriate APIs enabled and Service Account credentials.
-- **FFmpeg:** Required for video probing (ffprobe) and rendering (ffmpeg). Must be installed and available in the system path.
-- **Python 3.13+:** Required for the backend.
-- **Node.js 20+ / npm:** Required for the frontend.
+- **Python 3.13+** (`>=3.12,<3.14`) and `uv`
+- **Node.js 20+** and `npm`
+- **FFmpeg** (`ffmpeg` and `ffprobe` on `PATH`)
+- **Google Cloud Project** with Vertex AI and Cloud Storage enabled (optional when you set `LOCAL_SKIP_AI=true` for offline local testing)
+
+## Local End-to-End Quickstart
+
+Run the backend and frontend in two separate terminals to test the full upload, analysis, audit, and render workflow on your machine.
+
+### 1. Start the Backend API (Terminal 1)
+
+1. Open the `backend/` directory and install dependencies:
+
+   ```bash
+   cd backend
+   uv sync --all-groups
+   ```
+
+2. Start FastAPI in local subprocess mode:
+
+   ```bash
+   ENVIRONMENT=local \
+   AUTH_MODE=dev_bypass \
+   WORKFLOW_MODE=local_subprocess \
+   LOCAL_BASE_URL=http://127.0.0.1:8000 \
+   uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+
+3. For fully offline testing without GCP credentials, add `LOCAL_SKIP_AI=true` before `uv run`:
+
+   ```bash
+   ENVIRONMENT=local \
+   AUTH_MODE=dev_bypass \
+   WORKFLOW_MODE=local_subprocess \
+   LOCAL_SKIP_AI=true \
+   LOCAL_BASE_URL=http://127.0.0.1:8000 \
+   uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+
+4. Open `http://127.0.0.1:8000/healthz` or `http://127.0.0.1:8000/docs` to verify the API.
+
+### 2. Start the Frontend Studio (Terminal 2)
+
+1. Open the `frontend/` directory and install packages:
+
+   ```bash
+   cd frontend
+   npm install
+   ```
+
+2. Start the Vite development server:
+
+   ```bash
+   npm run dev
+   ```
+
+3. Open `http://localhost:5173`. Vite proxies `/api`, `/healthz`, and `/readyz` to `http://127.0.0.1:8000` by default.
+
+### 3. Run Verification Suites
+
+Run the backend and frontend checks from their respective directories:
+
+```bash
+cd backend && uv run ruff check app worker tests && uv run mypy app worker && uv run pytest
+```
+
+```bash
+cd frontend && npm run lint && npm run typecheck && npm test
+```
 
 ## License
 

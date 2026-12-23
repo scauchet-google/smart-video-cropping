@@ -1,30 +1,31 @@
-import { Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useParams } from "react-router-dom";
+import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { AppLayout } from "@/components/layout/AppLayout";
-import { AuditDashboard } from "@/pages/AuditDashboard";
-import { JobStatus } from "@/pages/JobStatus";
-import { NewJob } from "@/pages/NewJob";
-import { ResultComparison } from "@/pages/ResultComparison";
+import { NewJobPage } from "@/pages/NewJobPage";
+import { NotFoundPage } from "@/pages/NotFoundPage";
+import { ProjectsDashboard } from "@/pages/ProjectsDashboard";
+import { ReframeStudioPage } from "@/pages/ReframeStudioPage";
 
-function App() {
-	return (
-		<AppLayout>
-			<Routes>
-				<Route
-					path="/"
-					element={
-						<div className="max-w-5xl mx-auto space-y-6">
-							<h1 className="text-3xl font-bold tracking-tight">Dashboard</h1>
-							<p className="text-zinc-400">Welcome to the machine.</p>
-						</div>
-					}
-				/>
-				<Route path="/new" element={<NewJob />} />
-				<Route path="/job/:jobId" element={<JobStatus />} />
-				<Route path="/job/:jobId/audit" element={<AuditDashboard />} />
-				<Route path="/job/:jobId/result" element={<ResultComparison />} />
-			</Routes>
-		</AppLayout>
-	);
+function LegacyJobRedirect() {
+  const { jobId } = useParams<{ jobId: string }>();
+  return <Navigate to={jobId ? `/job/${jobId}` : "/"} replace />;
+}
+
+export function App() {
+  return (
+    <ErrorBoundary>
+      <AppLayout>
+        <Routes>
+          <Route path="/" element={<ProjectsDashboard />} />
+          <Route path="/new" element={<NewJobPage />} />
+          <Route path="/job/:jobId" element={<ReframeStudioPage />} />
+          <Route path="/job/:jobId/audit" element={<LegacyJobRedirect />} />
+          <Route path="/job/:jobId/result" element={<LegacyJobRedirect />} />
+          <Route path="*" element={<NotFoundPage />} />
+        </Routes>
+      </AppLayout>
+    </ErrorBoundary>
+  );
 }
 
 export default App;
