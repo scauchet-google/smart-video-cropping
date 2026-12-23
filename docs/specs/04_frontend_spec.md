@@ -32,10 +32,10 @@ This specification defines the production React single-page application (**Refra
 
 ### 2.1 Core Stack & V2 Cleanup
 - **Runtime:** React `19.2`, TypeScript `5.9` (`strict: true`), Vite `7.3`, Tailwind CSS `4.2` (`@tailwindcss/vite`), React Router `7.13`, Zustand `5.0`, Zod `3.24`, Lucide React `0.575`, `clsx` + `tailwind-merge`.
-- **Quality & Testing:** Biome `2.4` (single formatter + linter), Vitest `3.x`, `@testing-library/react`, Playwright + `@axe-core/playwright`.
+- **Quality & Testing:** Milestone 3 ships Biome `2.4` (single formatter + linter), Vitest `3.1`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`, and `jsdom` (27 unit and component tests via `npm run test`). Milestone 4 adds Playwright and `@axe-core/playwright` (`npm run test:e2e`) for browser E2E and WCAG CI gates.
 - **Explicit Deletions from V2:** Delete `frontend/eslint.config.js`, `frontend/components.json`, `frontend/src/App.css`, `frontend/src/assets/react.svg`, `frontend/public/vite.svg`. Remove all 9 unused runtime packages (`@radix-ui/react-*`, `framer-motion`, `class-variance-authority`, `tailwindcss-animate`) and redundant dev packages (`eslint`, `@eslint/js`, `eslint-plugin-react-hooks`, `eslint-plugin-react-refresh`, `typescript-eslint`, `globals`, `postcss`, `autoprefixer`). Regenerate `package-lock.json` cleanly via `npm install` (reverting V2's 10,482-line tab-formatting churn).
 
-### 2.2 `frontend/package.json`
+### 2.2 `frontend/package.json` (Milestone 3 Shipped)
 
 ```json
 {
@@ -46,14 +46,13 @@ This specification defines the production React single-page application (**Refra
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "typecheck": "tsc -b --noEmit",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "preview": "vite preview"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.2.0",
@@ -67,9 +66,7 @@ This specification defines the production React single-page application (**Refra
     "zustand": "^5.0.11"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.10.2",
     "@biomejs/biome": "^2.4.4",
-    "@playwright/test": "^1.51.0",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.0",
     "@testing-library/user-event": "^14.6.1",
@@ -85,6 +82,8 @@ This specification defines the production React single-page application (**Refra
   }
 }
 ```
+
+*Milestone 4 addition:* Add `@playwright/test`, `@axe-core/playwright`, and `"test:e2e": "playwright test"` when wiring browser E2E CI.
 
 ### 2.3 `frontend/biome.json` (Biome 2.x Compliant)
 
@@ -152,11 +151,16 @@ Zero hardcoded `localhost:8000` URLs exist anywhere in `src/`. Local development
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, loadEnv } from "vite";
+import { loadEnv } from "vite";
+import { defineConfig } from "vitest/config";
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   const proxyTarget = env.VITE_DEV_API_PROXY || "http://127.0.0.1:8000";
+  const extraAllowedHosts = (env.VITE_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
 
   return {
     plugins: [react(), tailwindcss()],
@@ -167,6 +171,7 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 5173,
+      allowedHosts: ["localhost", "127.0.0.1", ...extraAllowedHosts],
       proxy: {
         "/api": {
           target: proxyTarget,
@@ -182,18 +187,23 @@ export default defineConfig(({ mode }) => {
         },
       },
     },
+    test: {
+      environment: "jsdom",
+      setupFiles: "./src/test/setup.ts",
+      globals: true,
+    },
   };
 });
 ```
 
-**Environment Variables (`frontend/.env.example`):**
+**Environment Variables:**
 ```dotenv
 # Leave empty for same-origin deployment behind Cloud CDN / IAP or Vite dev proxy.
 VITE_API_BASE_URL=
 # Local Vite dev proxy target (dev server only, never bundled into client JS).
 VITE_DEV_API_PROXY=http://127.0.0.1:8000
-# Optional client-side upper bound matching backend MAX_UPLOAD_BYTES (10 GiB).
-VITE_MAX_UPLOAD_BYTES=10737418240
+# Optional comma-separated extra hostnames for remote dev proxies.
+VITE_ALLOWED_HOSTS=
 ```
 
 ---
@@ -220,13 +230,13 @@ npm run lint:fix
 npm run build
 npm run preview
 
-# Unit & component test suite (Vitest + Testing Library)
+# Unit & component test suite (Milestone 3: 27 Vitest tests)
 npm run test
 npm run test:watch
 
-# End-to-end & accessibility regression suite (Playwright + axe-core)
-npx playwright install chromium
-npm run test:e2e
+# End-to-end & accessibility regression suite (Deferred to Milestone 4: Playwright + axe-core)
+# npx playwright install chromium
+# npm run test:e2e
 ```
 
 ---
@@ -1355,11 +1365,13 @@ Shown inside `/job/:jobId` when `status === "COMPLETED"` (with an instant **Back
 
 ### 8.3 Testing Strategy
 
-| Layer | Runner | Scope & Required Test Cases |
+Milestone 3 ships 4 Vitest suites (`27` unit and component tests in `frontend/src/test/`) executed by `npm run test`. Milestone 4 adds Playwright and `@axe-core/playwright` (`npm run test:e2e`) for full browser E2E and automated WCAG CI verification.
+
+| Layer | Milestone & Runner | Scope & Test Coverage |
 |---|---|---|
-| **Unit (`src/**/*.test.ts`)** | Vitest (`npm run test`) | 1. Zod schema parsing (valid & malformed payloads, `NormalizedBox` bounds, all locked enums).<br>2. `computeContainedVideoRect` & `normalizedBoxToCanvas` across `16:9`, `2.39:1`, `16:10`, `4:3`, `9:20`.<br>3. `findSegmentAtTime` & `samplePreviewPath` binary search + interpolation at exact boundaries and 500-shot arrays.<br>4. `uploadFileResumable`: 0-byte rejection, verbatim `uploadHeaders` forwarding (incl. `x-goog-content-length-range`), missing `Location` CORS error, `308` `Range` offset advancement, chunk retry + `bytes */total` recovery, `AbortSignal` cancel.<br>5. `subscribeJobEvents`: `Last-Event-ID` deduplication, `event:` header fallback parsing, reconnect backoff, `401`/`404` fatal stop, 5s polling fallback.<br>6. `useStudioStore`: Split, Merge, Undo/Redo, dirty flag, `sessionStorage` draft save/restore. |
-| **Component (`src/**/*.test.tsx`)** | Vitest + Testing Library | 1. `UploadDropzone`: rejects invalid MIME on `drop`, surfaces vertical-input warning.<br>2. `PresetConfigPanel`: wires `ContentPreset`, `SmoothingPreset`, `WideFallback`, `BillingTier` into `POST /api/v1/jobs`.<br>3. `PipelineProgressView`: renders `AWAITING_AUDIT` (no render spinner), `FAILED` banner + Retry, `CANCELLED`.<br>4. `ShotInspector`: switches all 6 `FramingMode`s and enforces `If-Match` `409` conflict dialog.<br>5. `CompareExportView`: verifies Download triggers fresh `GET /download` and zero Unsplash URLs on error. |
-| **E2E & Accessibility (`e2e/*.spec.ts`)** | Playwright + `@axe-core/playwright` (`npm run test:e2e`) | 1. Full upload -> SSE milestones -> Audit triage -> `MANUAL_CROP` drag + Split -> Render -> Synced Compare -> Download -> Back to Edit Air Gap flow (mocked API/GCS routes + real small MP4 fixture).<br>2. Page reload mid-analysis and mid-audit verifying hydration & draft recovery.<br>3. Automated `axe-core` WCAG 2.1 AA scan across `/`, `/new`, `/job/:id` (Processing, Editor, Compare) asserting `0` critical/serious violations + keyboard-only workflow test. |
+| **Unit (`src/test/*.test.ts`)** | **Shipped (M3)** — Vitest (`npm run test`, 23 tests) | 1. `schemas_and_client.test.ts` (10 tests): Zod schema parity, `NormalizedBox` ordering, safe URL validation, `toEdlShotPatch` read-only stripping, all 15 API client methods (`If-Match`, `Idempotency-Key`, `ETag`, `ApiError`).<br>2. `uploader_and_sse.test.ts` (7 tests): `uploadFileResumable` (`0`-byte / `10 GiB` / 256 KiB guards, verbatim `uploadHeaders`, `308`/`Range`, retry probe, `AbortError`) and `subscribeJobEvents` (`Last-Event-ID`, `event:` fallback, reconnect backoff, 5s polling fallback, `404` close).<br>3. `video_sync_and_store.test.ts` (6 tests): `computeContainedVideoRect`, `O(log N)` segment/preview/track lookups, `clampManualCrop`, Canvas 2D renderers for all 6 `FramingMode`s, and `useStudioStore` (Undo/Redo, split/merge, `sessionStorage` drafts). |
+| **Component (`src/test/pages_ui.test.tsx`)** | **Shipped (M3)** — Vitest + Testing Library (`npm run test`, 4 tests) | `ProjectsDashboard` list and native `<dialog>` delete, `NewJobPage` dropzone validation and `SampleClipsDrawer` demo launch, `ReframeStudioPage` mode override + `409` conflict recovery + Air Gap render trigger + Export/Edit toggle, and `NotFoundPage`. |
+| **E2E & Accessibility (`e2e/*.spec.ts`)** | **Planned (M4)** — Playwright + `@axe-core/playwright` (`npm run test:e2e`) | 1. Full upload -> SSE milestones -> Audit triage -> `MANUAL_CROP` drag + Split -> Render -> Synced Compare -> Download -> Back to Edit Air Gap browser flow.<br>2. Page reload mid-analysis and mid-audit verifying hydration and draft recovery.<br>3. Automated `axe-core` WCAG 2.1 AA scan across `/`, `/new`, `/job/:id` asserting `0` critical/serious violations plus keyboard-only workflow test. |
 
 ### 8.4 Always / Ask First / Never Boundaries
 

@@ -657,10 +657,11 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401` if missing/invalid
 3. **Staging GCP E2E & Load Gate:** Full resumable upload -> `analysis-workflow` -> HITL `PUT /edl` -> `render-workflow` -> Air Gap re-render -> download; plus 60-minute broadcast archive verifying `<10 min` total render latency and variable TCO within Section 7.2 bounds.
 
 ### 8.3 Implementation Milestones
-- **Milestone 1 (Complete — `980149c`):** Core Option B media/AI engine (`stage0_probe`, `stage2_video_director`, `stage3_camera`, `stage4_compositor`, `map_reduce`, `worker/cli`), live `ForBiggerFun` QA verification, and 40/40 unit + synthetic FFmpeg tests green.
-- **Milestone 2 (In Progress):** Prune retired Option A modules/deps (`mediapipe`, `google-cloud-speech`), sync specs to Option B, build stateless FastAPI Control Plane (SQLAlchemy SQLite WAL/Postgres, IAM `signBlob` V4 URLs, IAP/OIDC auth + rate limiting + security headers, tenant-isolated REST + DB-backed SSE with `Last-Event-ID`, Cloud Workflows YAMLs, multi-stage `backend/Dockerfile`, and full API/security tests).
-- **Milestone 3:** Build unified React Reframe Studio (`04_frontend_spec.md`) connected to `/api/v1` + SSE + `preview_path`.
-- **Milestone 4:** Staging GCP deployment on `fsa-smart-crop` (`europe-west1`), 20-clip 7-archetype quality benchmark, 60-min archive load/TCO validation, and launch runbooks.
+- **Milestone 1 (Complete — `8a7a126`):** Ships the core Option B media and AI engine (`stage0_probe`, `stage2_video_director`, `stage3_camera`, `stage4_compositor`, `map_reduce`, `worker/cli`), live `ForBiggerFun` QA verification, and 40 unit and synthetic FFmpeg tests.
+- **Milestone 2 (Complete — `246cade`):** Removes retired Option A dependencies (`mediapipe`, `google-cloud-speech`), aligns all specs to Option B, and ships the stateless FastAPI Control Plane (SQLAlchemy SQLite WAL / PostgreSQL, IAM `signBlob` V4 URLs, IAP/OIDC auth, rate limiting, security headers, DB-backed SSE with `Last-Event-ID`, Cloud Workflows YAMLs, multi-stage `backend/Dockerfile`, and full API/security tests).
+- **Milestone 2.5 (Complete — `1bef389`):** Connects the Control Plane and Worker Plane through `worker/db_reporter.py`, `--sync-db`, `--tenant-id`, `--local-root`, and `mark-failed` across `worker/cli.py` and `workflows/*.yaml`, plus `LocalDiskStorageService`, `LocalSubprocessOrchestrator`, and `/api/v1/local-storage` for real local end-to-end execution.
+- **Milestone 3 (Complete — `f8dbffa`, `dfd7957`):** Ships the Lunear Unified Reframe Studio frontend (`ProjectsDashboard`, `NewJobPage`, `ReframeStudioPage`, dual 16:9/9:16 canvases, chunked V4 uploader, SSE client, Zustand store, configurable `VITE_ALLOWED_HOSTS`, and 27 Vitest unit/component tests).
+- **Milestone 4 (Next):** Deploys Cloud Run Services, Cloud Run Jobs, Cloud SQL, and Cloud Workflows on `fsa-smart-crop` (`europe-west1`), adds Playwright and `@axe-core/playwright` E2E/accessibility tests (`npm run test:e2e`), runs the 20-clip 7-archetype quality benchmark and 60-minute archive load/TCO validation, and finalizes operational runbooks.
 
 ### 8.4 Assumptions & Open Questions
 **Assumptions:**

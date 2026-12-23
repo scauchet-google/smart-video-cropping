@@ -1,52 +1,208 @@
-# Smart-Cropping Backend
+# Smart-Cropping Engine V3 — Backend
 
-This is the backend (Control Plane) for the Smart-Cropping Engine V2, built with FastAPI. It orchestrates video processing tasks: segmenting scenes, tracking objects, leveraging Gemini to follow the correct target, and rendering a dynamically cropped 9:16 vertical video using FFmpeg.
+The backend powers the Smart-Cropping Engine V3 Control Plane and Media Worker Plane. It reframes arbitrary 16:9 videos into vertical `9:16` deliverables (`4:5` and `1:1` schema-ready) on Google Cloud Platform.
 
-## Tech Stack
+## Architecture Overview
 
-- **Framework:** FastAPI
-- **Languages:** Python 3.13+
-- **Key Dependencies:** Google Cloud Storage, Google Cloud Video Intelligence API, Google GenAI SDK (Gemini 3.0), SQLAlchemy, FFmpeg.
+The backend separates API orchestration from media compute across an immutable Air Gap (`track_registry.json` and versioned `edl_v{N}.json`).
+
+1. **Control Plane (`app/`)**: Stateless FastAPI service that handles IAP/OIDC auth, tenant isolation, rate limits, SQLAlchemy storage, V4 signed URLs, and SSE streams.
+2. **Worker Plane (`worker/`)**: Python CLI that runs Stage 0 probing (`ffprobe`, `PySceneDetect`, `cropdetect`) and Stage 2 Vertex AI `gemini-4-hydrogen` direction. It also executes Stage 3 camera solving and Stage 4 single-pass FFmpeg-OpenCV-FFmpeg compositing.
+3. **Orchestration (`workflows/`)**: Decoupled Cloud Workflows (`analysis_workflow.yaml`, `render_workflow.yaml`) run Cloud Run Jobs in GCP. `LocalSubprocessOrchestrator` runs the same CLI locally.
+
+The V3 architecture removes all dependencies on deprecated Cloud Video Intelligence API, `gemini-2.5-flash`, `mediapipe`, and `google-cloud-speech`.
 
 ## Prerequisites
 
-1. **Python:** Ensure you have Python 3.13+ installed. We recommend using `uv` for lightning-fast package management.
-2. **FFmpeg:** `ffmpeg` and `ffprobe` must be installed on your system.
-3. **Google Cloud Credentials:** Access to GCP with the following services enabled:
-   - Video Intelligence API
-   - Cloud Storage
-   - Vertex AI (for Gemini 3.0)
+Install these tools before you run the backend:
+
+- Python `3.13+` (`>=3.12,<3.14`) and `uv`
+- `ffmpeg` and `ffprobe` on `PATH` (compatible with FFmpeg `7.x`, `8.x`, and `9.x`)
+- Google Cloud Application Default Credentials (`gcloud auth application-default login`) for live Vertex AI (`gemini-4-hydrogen` / `gemini-3.8-flash`) and Cloud Storage calls
 
 ## Environment Variables
 
-Create a `.env` file in this directory with at least the following configuration (and any GCP-specific vars required by default ADC):
+`app/core/config.py` loads typed settings from environment variables or `backend/.env`.
 
-```env
-LOG_LEVEL=INFO
-GCS_OUTPUT_BUCKET=fsa-smart-crop-outputs
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENVIRONMENT` | `local` | Runtime environment (`local`, `staging`, `prod`). |
+| `LOG_LEVEL` | `INFO` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./smart_crop_local.db` | Async SQLAlchemy URL (SQLite WAL locally, PostgreSQL in cloud). |
+| `GCP_PROJECT` | `fsa-smart-crop` | Google Cloud project ID. |
+| `GCP_REGION` | `europe-west1` | Region for Cloud Run and Cloud Workflows. |
+| `VERTEX_LOCATION` | `global` | Vertex AI endpoint location for `gemini-4-hydrogen`. |
+| `GCS_BUCKET` | `fsa-smart-crop` | Default Cloud Storage bucket name. |
+| `RAW_BUCKET` | `fsa-smart-crop` | Bucket for uploaded source videos and allowlisted demos. |
+| `ARTIFACTS_BUCKET` | `fsa-smart-crop` | Bucket for `media_manifest.json`, `track_registry.json`, `edl_v{N}.json`, and map chunks. |
+| `OUTPUTS_BUCKET` | `fsa-smart-crop` | Bucket for final mastered MP4 outputs. |
+| `SIGNING_SERVICE_ACCOUNT_EMAIL` | `""` | Service account email for IAM `signBlob` V4 URL signing. |
+| `ANALYSIS_WORKFLOW_NAME` | `analysis-workflow` | Cloud Workflows resource name for Phase 1 analysis. |
+| `RENDER_WORKFLOW_NAME` | `render-workflow` | Cloud Workflows resource name for Phase 2 rendering. |
+| `WORKFLOW_MODE` | `local_subprocess` | Execution backend (`local_subprocess` or `cloud_workflows`). |
+| `LOCAL_STORAGE_DIR` | `./.local_data` | Root directory for `LocalDiskStorageService` in local mode. |
+| `LOCAL_SKIP_AI` | `false` | Set `true` to use the deterministic fallback without Vertex AI calls. |
+| `LOCAL_BASE_URL` | `http://127.0.0.1:8000` | Base URL for local HMAC-signed upload and download links (set `""` for relative proxy paths). |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Primary Vertex AI Video Understanding model. |
+| `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` | Fallback Vertex AI model on transient `429`/`5xx` timeouts. |
+| `AUTH_MODE` | `dev_bypass` | Auth mode (`dev_bypass` in `local` only; `iap` or `oidc` in `staging`/`prod`). |
+| `IAP_AUDIENCE` | `""` | Expected Cloud IAP JWT audience (required when `AUTH_MODE=iap` outside `local`). |
+| `OIDC_ISSUER` | `""` | Expected OIDC JWT issuer claim. |
+| `OIDC_AUDIENCE` | `""` | Expected OIDC JWT audience (required when `AUTH_MODE=oidc` outside `local`). |
+| `ALLOWED_ORIGINS` | `["http://localhost:5173"]` | Explicit JSON list of CORS origins (wildcard `*` fails startup). |
+| `MAX_UPLOAD_BYTES` | `10737418240` | Maximum upload size (`10 GiB`). |
+| `MAX_DURATION_SEC` | `14400` | Maximum source video duration (`4 hours`). |
+| `MAX_ACTIVE_JOBS_PER_TENANT` | `5` | Maximum concurrent active jobs per tenant (`429` when exceeded). |
+| `RATE_LIMIT_RPM` | `120` | Per-tenant requests-per-minute limit (`429` with `Retry-After`). |
+| `SIGNED_URL_TTL_MINUTES` | `15` | Expiration window for signed GET playback and download URLs. |
+| `UPLOAD_URL_TTL_MINUTES` | `60` | Expiration window for signed resumable PUT upload URLs. |
+| `MAP_REDUCE_THRESHOLD_SEC` | `600` | Duration threshold above which rendering uses Map-Reduce (`> 10 min`). |
+| `MAP_CHUNK_TARGET_SEC` | `300` | Target shot-aligned duration per Map-Reduce chunk (`5 min`). |
+| `MAX_MAP_TASKS` | `24` | Upper limit on parallel Cloud Run Job Map tasks. |
+| `DIRECTOR_CONCURRENCY` | `4` | Maximum concurrent Vertex AI chapter requests. |
+
+## Install Dependencies
+
+Run this command from `backend/`:
+
+```bash
+uv sync --all-groups
 ```
 
-## Running Locally
+## Run the Control Plane API Locally
 
-1. Install dependencies using `uv` or your standard package manager:
+Start FastAPI in `local_subprocess` mode to execute real `worker.cli` subprocesses against SQLite WAL and local disk storage.
 
-   ```bash
-   uv venv
-   source .venv/bin/activate
-   uv sync
-   ```
-
-2. Start the development server using uvicorn:
+1. Start the API with live Vertex AI `gemini-4-hydrogen`:
 
    ```bash
-   uv run uvicorn app.main:app --reload
+   ENVIRONMENT=local WORKFLOW_MODE=local_subprocess LOCAL_SKIP_AI=false \
+     LOCAL_BASE_URL=http://127.0.0.1:8000 \
+     uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
    ```
 
-3. View the API documentation at `http://127.0.0.1:8000/docs`.
+2. Or start the API completely offline without GCP credentials:
 
-## Key Modules
+   ```bash
+   ENVIRONMENT=local WORKFLOW_MODE=local_subprocess LOCAL_SKIP_AI=true \
+     LOCAL_BASE_URL=http://127.0.0.1:8000 \
+     uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
 
-- `app.services.module_a_eyes`: Connects to Video Intelligence for tracking.
-- `app.services.module_b_brain`: Uses Gemini to select the right track to follow per shot.
-- `app.services.module_c_touch`: Calculates smooth cinematic trajectories for cropping.
-- `app.services.module_d_hands`: Combines tracks and orchestrates FFmpeg execution.
+3. Open the OpenAPI documentation at `http://127.0.0.1:8000/docs`.
+
+Set `LOCAL_BASE_URL=""` when Vite proxies `/api` so local upload and download links stay same-origin.
+
+## Run `worker.cli` Standalone
+
+`worker/cli.py` exposes seven subcommands for local execution and Cloud Run Jobs.
+
+1. Run the complete Stages 0–4 pipeline on a local video file:
+
+   ```bash
+   uv run python -m worker.cli run-local \
+     --input /path/to/input.mp4 \
+     --output /path/to/output_9x16.mp4 \
+     --preset AUTO_DIRECTOR \
+     --smoothing CINEMATIC \
+     --aspect 9:16 \
+     --work-dir /tmp/smartcrop_work
+   ```
+
+   Add `--skip-ai` to use the deterministic fallback without calling Vertex AI. Add `--source-gcs-uri gs://<bucket>/path.mp4` to stream directly from Cloud Storage to `gemini-4-hydrogen`.
+
+2. Run individual Cloud Run Job stages directly. Pass `--sync-db` to write status and SSE events via `worker/db_reporter.py`, and `--local-root` to use local disk instead of GCS:
+
+   ```bash
+   # Stage 0: Probe, PySceneDetect, and cropdetect
+   uv run python -m worker.cli stage0 \
+     --job-id "$JOB_ID" --tenant-id dev-local --input "$SOURCE_URI" --local-root ./.local_data --sync-db
+
+   # Stage 2 + Stage 3: Gemini 4 Hydrogen Video Director and camera path solve
+   uv run python -m worker.cli stage2 \
+     --job-id "$JOB_ID" --tenant-id dev-local --input "$SOURCE_URI" --local-root ./.local_data --sync-db
+
+   # Stage 4 (<= 600s): Single-task render
+   uv run python -m worker.cli render-single \
+     --job-id "$JOB_ID" --tenant-id dev-local --render-run-id "$RUN_ID" --edl-version 1 \
+     --input "$SOURCE_URI" --output-gcs-uri "$OUTPUT_URI" --local-root ./.local_data --sync-db
+
+   # Stage 4 (> 600s): Map-Reduce chunk render and lossless concat reduce
+   CLOUD_RUN_TASK_INDEX=0 CLOUD_RUN_TASK_COUNT=2 uv run python -m worker.cli render-map \
+     --job-id "$JOB_ID" --tenant-id dev-local --render-run-id "$RUN_ID" --edl-version 1 \
+     --input "$SOURCE_URI" --local-root ./.local_data --sync-db
+
+   uv run python -m worker.cli render-reduce \
+     --job-id "$JOB_ID" --tenant-id dev-local --render-run-id "$RUN_ID" --edl-version 1 \
+     --input "$SOURCE_URI" --output-gcs-uri "$OUTPUT_URI" --local-root ./.local_data --sync-db
+
+   # Failure callback (invoked by Cloud Workflows except blocks)
+   uv run python -m worker.cli mark-failed \
+     --job-id "$JOB_ID" --tenant-id dev-local --error-code WORKFLOW_FAILED \
+     --error-message "Stage failed" --sync-db
+   ```
+
+## API Endpoint Summary
+
+All `/api/v1/*` routes enforce server-side authentication, tenant scoping (`404` on cross-tenant lookups), per-tenant rate limits (`429`), and strict security headers.
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /healthz`, `GET /readyz` | Liveness probe and database readiness check (`200` / `503`). |
+| `GET /api/v1/demos` | Return server-allowlisted sample clips (zero raw `gs://` URIs). |
+| `POST /api/v1/jobs` | Create an `UPLOAD` job (`201` + V4 signed `upload_url`/`upload_headers`) or start a `DEMO` job (`202`). |
+| `POST /api/v1/jobs/{job_id}/upload-complete` | Verify exact byte size and container magic bytes (`ftyp`/`moov` or EBML) and launch analysis (`202`). |
+| `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}` | List tenant jobs with cursor pagination/filters or fetch job detail and cost telemetry. |
+| `GET /api/v1/jobs/{job_id}/events` | Stream database-backed SSE telemetry (`job_status`, `stage_progress`, `job_error`) with `Last-Event-ID` replay. |
+| `GET /api/v1/jobs/{job_id}/edl` | Return the active versioned EDL, tracks, `MediaProfile`, fresh 15-minute signed URLs, and `ETag`. |
+| `PUT /api/v1/jobs/{job_id}/edl` | Save HITL edits with `If-Match` optimistic locking, recompute Stage 3 `preview_path`, and persist `edl_v{N+1}`. |
+| `POST /api/v1/jobs/{job_id}/render` | Trigger Air Gap rendering (`Idempotency-Key` deduplicated; zero AI re-analysis). |
+| `GET /api/v1/jobs/{job_id}/download` | Mint fresh 15-minute signed playback and `Content-Disposition: attachment` download URLs. |
+| `POST /api/v1/jobs/{job_id}/retry`, `POST /api/v1/jobs/{job_id}/cancel`, `DELETE /api/v1/jobs/{job_id}` | Retry from the last checkpoint, cancel an active workflow, or soft-delete an idle job. |
+
+In `ENVIRONMENT=local` + `WORKFLOW_MODE=local_subprocess` only, `app/api/v1/local_storage.py` also mounts HMAC-signed resumable upload and download routes under `/api/v1/local-storage/*`. These routes never mount in `staging` or `prod`.
+
+## Cloud Workflows & Docker Build
+
+1. Build the unified non-root container image (`python:3.13-slim-bookworm` + `uv` + `ffmpeg`, UID `10001`):
+
+   ```bash
+   docker build -t smartcrop-backend:v3 .
+   ```
+
+2. Validate and deploy the two Cloud Workflows (`workflows/analysis_workflow.yaml` and `workflows/render_workflow.yaml`):
+
+   ```bash
+   uv run python -c "import yaml; yaml.safe_load(open('workflows/analysis_workflow.yaml')); yaml.safe_load(open('workflows/render_workflow.yaml')); print('YAML OK')"
+
+   gcloud workflows deploy analysis-workflow \
+     --project="$GCP_PROJECT" --location="$GCP_REGION" \
+     --source=workflows/analysis_workflow.yaml
+
+   gcloud workflows deploy render-workflow \
+     --project="$GCP_PROJECT" --location="$GCP_REGION" \
+     --source=workflows/render_workflow.yaml
+   ```
+
+## Test, Lint, and Typecheck
+
+Run the full backend verification gate from `backend/`:
+
+```bash
+uv run ruff check app worker tests
+uv run ruff format --check app worker tests
+uv run mypy app worker
+uv run pytest -v
+```
+
+Run individual test suites by marker:
+
+```bash
+uv run pytest -m unit -v   # Contracts, DB repository, camera solver, Option B director, CLI
+uv run pytest -m api -v    # REST/SSE contracts, security boundaries, local E2E worker bridge
+uv run pytest -m media -v  # 10-case live FFmpeg golden mastering suite
+```
+
+## Documentation
+
+Read the full backend architecture and contract specifications in [../docs/specs/03_backend_spec.md](../docs/specs/03_backend_spec.md) and [../docs/specs/02_global_tdd.md](../docs/specs/02_global_tdd.md).

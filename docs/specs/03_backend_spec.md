@@ -1,6 +1,6 @@
 # Smart-Cropping Engine V3 — Backend Specification
 
-**Status:** Verified V3 Specification (Milestone 2 — Option B Native Video Director & Control Plane)
+**Status:** Shipped V3 Specification (Option B Native Video Director, Control Plane & Worker Bridge)
 **Source of Truth:** [02_global_tdd.md](./02_global_tdd.md)
 **Companion Specs:** [01_user_stories.md](./01_user_stories.md), [02_global_tdd.md](./02_global_tdd.md), [04_frontend_spec.md](./04_frontend_spec.md)
 **Target Platform:** First-Party Google Cloud Platform (GCP), December 2026 Stack (`project_id = "fsa-smart-crop"`, `region = "europe-west1"`, `vertex_location = "global"`, `gcs_bucket = "fsa-smart-crop"`, Python 3.13+, FastAPI on Cloud Run Service, Cloud Run Jobs with Startup CPU Boost, Cloud Workflows, Cloud SQL PostgreSQL, Private GCS, Vertex AI `gemini-4-hydrogen`)
@@ -29,18 +29,18 @@ This specification defines the complete server-side implementation of Smart-Crop
 |---|---|---|
 | `US-01` | `api/v1/jobs.py` (`POST /jobs`, `POST /upload-complete`, `POST /cancel`), `services/gcs_signer.py` | API contract test: MIME/size bounds (`10 GiB`), GCS magic-byte check, `PENDING_UPLOAD -> QUEUED_ANALYSIS` |
 | `US-02` | `api/v1/demos.py` (`GET /demos`), `models/contracts.py` (`ContentPreset`, `SmoothingPreset`, `wide_fallback`, `TargetAspect`, `BillingTier`) | Unit + API test verifying presets persist to `jobs` and flow into Stages 2 and 3 |
-| `US-03` | `api/v1/events.py` (`GET /events` SSE + `Last-Event-ID`), `api/v1/jobs.py` (`POST /cancel`, `POST /retry`), `services/workflows_client.py` | SSE replay test, Cloud Workflows cancel mock test, Stage 0 checkpoint retry test |
+| `US-03` | `api/v1/events.py` (`GET /events` SSE + `Last-Event-ID`), `api/v1/jobs.py` (`POST /cancel`, `POST /retry`), `services/orchestrator.py`, `services/local_runtime.py` | SSE replay test, Cloud Workflows cancel mock test, Stage 0 checkpoint retry test |
 | `US-04` | `api/v1/edl.py` (`GET /edl`), `services/gcs_signer.py`, `worker/stages/stage3_camera.py` (`preview_path`) | Fresh 15-min V4 GET URL test; `preview_path` matches Stage 4 rendered pixel rects (`<= 2 px`) |
 | `US-05` | `workflows/analysis_workflow.yaml`, `worker/stages/stage2_video_director.py` (4×3 reference grid, `needs_review`, `review_reasons`) | Unit tests for 4×3 anchor grid, `[0..1000]` -> `NormalizedBox`, `SPLIT_SCREEN_2UP` guard, timeout fallback |
 | `US-06` | `api/v1/edl.py` (`PUT /edl` w/ `If-Match`), `models/contracts.py` (all 6 `FramingMode`s, `ManualCropKeyframe`), `stage3_camera.py` | `409 Conflict` on stale `If-Match`, `422` on invalid mode/split/merge, `extra="forbid"` security test |
-| `US-07` | `api/v1/render.py` (`POST /render`, `GET /download`), `workflows/render_workflow.yaml`, `stage4_compositor.py` | `ffprobe` test (`1080x1920`, `yuv420p`, `bt709`, `+faststart`, AAC); `Content-Disposition` filename check |
-| `US-08` | `api/v1/render.py` (allows `COMPLETED -> QUEUED_RENDER`), `db/models.py` (`last_good_render_id`), `render_workflow.yaml` | Integration test confirming `0` `analysis-workflow` calls on re-render and preserved `last_good_render_id` |
+| `US-07` | `api/v1/jobs.py` (`POST /render`, `GET /download`), `workflows/render_workflow.yaml`, `stage4_compositor.py` | `ffprobe` test (`1080x1920`, `yuv420p`, `bt709`, `+faststart`, AAC); `Content-Disposition` filename check |
+| `US-08` | `api/v1/jobs.py` (allows `COMPLETED -> QUEUED_RENDER`), `db/models.py` (`last_good_render_id`), `render_workflow.yaml` | Integration test confirming `0` `analysis-workflow` calls on re-render and preserved `last_good_render_id` |
 | `US-09` | `workflows/render_workflow.yaml` (`> 600s` branch), `worker/map_reduce.py` (`--tasks=N` Map + lossless concat Reduce) | 12-min synthetic `N=3` Map-Reduce test asserting exact frame parity and `< 20 ms` A/V drift |
 | `US-10` | `worker/stages/stage0_probe.py` (`ffprobe`, `PySceneDetect`, `cropdetect`), `stage4_compositor.py` (HDR->BT.709, VFR->CFR, silent audio) | 10-case live FFmpeg synthetic golden test suite |
 | `US-11` | `api/v1/jobs.py` (`GET /jobs` cursor pagination, `DELETE /jobs/{id}`), `api/v1/edl.py` (fresh V4 GET signing), `db/repository.py` | DB pagination/filter/soft-delete tests + expired-URL regeneration test across restarts |
 | `US-12` | `core/auth.py` (IAP `ES256` / OIDC `RS256`), `core/rate_limit.py` (`429`), `core/config.py` (strict CORS), `db/repository.py`, `stage4_compositor.py` (`-protocol_whitelist`) | Security regression suite: `401` unauth / `alg: none` / expired JWT, `404` cross-tenant, `429` rate limit, SSRF rejection |
-| `US-13` | `api/health.py` (`/healthz`, `/readyz`), `core/logging.py` (structured JSON + secret redaction), `db/models.py` (`render_runs` idempotency) | Readiness DB/GCS failure test (`503`), duplicate `Idempotency-Key` test, log redaction test |
-| `US-14` | `services/cost_meter.py`, `api/v1/jobs.py` (quotas `413`/`429`), `worker/cli.py` (`finally:` scratch purge) | Cost metering unit test, quota enforcement test, AST guard forbidding Video Intelligence / MediaPipe / Speech |
+| `US-13` | `api/v1/health.py` (`/healthz`, `/readyz`), `db/models.py` (`render_runs` idempotency), `worker/db_reporter.py` | Readiness DB/GCS failure test (`503`), duplicate `Idempotency-Key` test, worker lifecycle sync tests |
+| `US-14` | `worker/stages/stage2_video_director.py` (`cost_metrics`), `worker/db_reporter.py`, `api/v1/jobs.py` (quotas `413`/`429`), `worker/cli.py` (`finally:` scratch purge) | Cost metering unit test, quota enforcement test, AST guard forbidding Video Intelligence / MediaPipe / Speech |
 
 ---
 
@@ -237,62 +237,71 @@ backend/
 ├── Dockerfile                          # Unified multi-stage non-root Python 3.13 + FFmpeg + uv image
 ├── pyproject.toml
 ├── uv.lock
-├── .env.example
+├── README.md
 ├── workflows/
-│   ├── analysis_workflow.yaml          # 2-step Option B: stage0-probe -> stage2-video-director
-│   └── render_workflow.yaml            # <=600s render-single vs >600s render-map (--tasks=N) + render-reduce
+│   ├── analysis_workflow.yaml          # 2-step Option B: stage0 -> stage2 (--sync-db, --tenant-id, mark-failed)
+│   └── render_workflow.yaml            # <=600s render-single vs >600s render-map + render-reduce (--sync-db, mark-failed)
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                         # create_app() factory + module-level `app = create_app()`, CORS, security headers
+│   ├── main.py                         # create_app() factory + lazy ASGI `app`, CORS, SecurityHeadersMiddleware, lifespan shutdown
 │   ├── core/
-│   │   ├── config.py                   # Typed Settings (pydantic-settings) with prod safety validators
-│   │   ├── auth.py                     # IAP (ES256) / OIDC (RS256) JWT verification -> AuthContext(tenant_id, user_id)
-│   │   ├── rate_limit.py               # Per-tenant token-bucket / sliding-window rate limiter (429)
-│   │   └── logging.py                  # Structured Cloud Logging JSON formatter + signed-URL/Bearer redactor
+│   │   ├── __init__.py
+│   │   ├── config.py                   # Typed Settings (pydantic-settings) incl. local_storage_dir, local_skip_ai, local_base_url
+│   │   ├── auth.py                     # IAP (ES256) / OIDC (RS256) JWT verification -> AuthPrincipal
+│   │   ├── rate_limit.py               # Per-tenant sliding-window rate limiter (429 + Retry-After)
+│   │   └── security_headers.py         # SecurityHeadersMiddleware (nosniff, DENY, no-referrer, no-store on /api/*)
 │   ├── db/
 │   │   ├── __init__.py
 │   │   ├── session.py                  # AsyncEngine + SQLite WAL/FK pragma listener + init_db + get_db_session
 │   │   ├── models.py                   # SQLAlchemy ORM: JobRow, EdlVersionRow, RenderRunRow, JobEventRow
-│   │   └── repository.py               # Tenant-scoped CRUD, ALLOWED_TRANSITIONS, optimistic locking, SSE events
+│   │   └── repository.py               # Tenant-scoped CRUD, ALLOWED_TRANSITIONS, optimistic locking, bridge helpers, SSE events
 │   ├── models/
+│   │   ├── __init__.py
 │   │   └── contracts.py                # Locked enums, MediaManifest, TrackRegistry, FramingPlan, REST & SSE DTOs
 │   ├── services/
+│   │   ├── __init__.py
+│   │   ├── demo_catalog.py             # Server-allowlisted demo_id -> sample/...
 │   │   ├── gcs_signer.py               # IAM signBlob V4 signed PUT/GET + GCS magic-byte & JSON artifact I/O
-│   │   ├── workflows_client.py         # Cloud Workflows dispatch/cancel (+ local background adapter)
-│   │   ├── demo_catalog.py             # Server-allowlisted demo_id -> gs://{RAW_BUCKET}/demos/...
-│   │   └── edl_service.py              # EDL validation, split/merge, optimistic locking, Stage 3 preview solve
+│   │   ├── orchestrator.py             # CloudWorkflowsOrchestrator + InMemoryRecordingOrchestrator
+│   │   └── local_runtime.py            # LocalDiskStorageService (HMAC tokens) + LocalSubprocessOrchestrator (Milestone 2.5)
 │   └── api/
-│       ├── deps.py                     # FastAPI DI providers (DB session, Settings, Auth, RateLimiter, Services)
-│       ├── health.py                   # GET /healthz, GET /readyz
+│       ├── __init__.py
 │       └── v1/
-│           ├── router.py               # Aggregates v1 routers under /api/v1
+│           ├── __init__.py
+│           ├── deps.py                 # FastAPI DI providers (DB session, Settings, Auth, RateLimiter, Services)
+│           ├── health.py               # GET /healthz, GET /readyz
 │           ├── demos.py                # GET /demos
-│           ├── jobs.py                 # POST/GET/DELETE /jobs, /upload-complete, /retry, /cancel
-│           ├── edl.py                  # GET/PUT /jobs/{job_id}/edl
-│           ├── render.py               # POST /jobs/{job_id}/render, GET /jobs/{job_id}/download
-│           └── events.py               # GET /jobs/{job_id}/events (SSE + Last-Event-ID)
+│           ├── jobs.py                 # POST/GET/DELETE /jobs, /upload-complete, /render, /download, /retry, /cancel
+│           ├── edl.py                  # GET/PUT /jobs/{job_id}/edl (If-Match, Stage 3 preview solve)
+│           ├── events.py               # GET /jobs/{job_id}/events (SSE + Last-Event-ID)
+│           └── local_storage.py        # Local-only GCS-compatible resumable upload/download router (never mounted in staging/prod)
 ├── worker/
 │   ├── __init__.py
-│   ├── cli.py                          # Entrypoint: run-local, stage0, stage2, render-single, render-map, render-reduce
-│   ├── map_reduce.py                   # Shot-aligned chunk planner, ChunkManifest, CLOUD_RUN_TASK_INDEX helpers
+│   ├── cli.py                          # Entrypoint: run-local, stage0, stage2, render-single, render-map, render-reduce, mark-failed
+│   ├── db_reporter.py                  # Transactional DB + SSE status/progress/failure reporter (--sync-db, Milestone 2.5)
+│   ├── map_reduce.py                   # Shot-aligned chunk planner, ChunkManifest, CLOUD_RUN_TASK_INDEX, safe_resolve_path
 │   └── stages/
+│       ├── __init__.py
 │       ├── stage0_probe.py             # ffprobe MediaProfile, PySceneDetect, cropdetect
 │       ├── stage2_video_director.py    # Option B: 4x3 reference grid + Vertex AI gemini-4-hydrogen + fallback
 │       ├── stage3_camera.py            # Per-shot non-causal CameraPathSolver (6 FramingModes)
 │       └── stage4_compositor.py        # Single-pass FFmpeg decode -> OpenCV/NumPy -> FFmpeg encode + concat
 └── tests/
+    ├── conftest.py
     ├── unit/
     │   ├── test_contracts_and_config.py
     │   ├── test_camera_and_ai.py       # Camera solver + AST guard (no videointelligence/mediapipe/speech)
     │   ├── test_video_director.py      # Option B director, 4x3 grid, timeout fallback, validation
+    │   ├── test_db_repository.py       # Tenant isolation, state machine, optimistic EDL lock, idempotency, SSE replay
+    │   ├── test_bridge_and_local_runtime.py # HMAC LocalDiskStorageService, db_reporter lifecycle, mark-failed
     │   └── test_map_reduce_and_cli.py
     ├── api/
-    │   ├── test_jobs_and_uploads.py
-    │   ├── test_edl_and_air_gap.py
-    │   ├── test_sse_events.py
-    │   └── test_security_boundaries.py # IAP/OIDC alg:none/exp, tenant 404, 429 rate limit, SSRF, headers
-    └── golden/
-        └── test_synthetic_ffmpeg_suite.py  # 10-case live FFmpeg golden verification suite
+    │   ├── __init__.py
+    │   ├── test_api_contracts.py       # Full 15-endpoint REST + SSE + Air Gap contract suite
+    │   ├── test_e2e_worker_bridge.py   # Real chunked upload -> worker.cli subprocesses -> PUT /edl -> render -> ffprobe E2E
+    │   └── test_security_boundaries.py # IAP/OIDC alg:none/exp, tenant 404, 429 rate limit, SSRF, headers, prod route guard
+    └── media/
+        └── test_golden_ffmpeg.py       # 10-case live FFmpeg golden verification suite
 ```
 
 ---
@@ -331,8 +340,14 @@ class Settings(BaseSettings):
     artifacts_bucket: str = "fsa-smart-crop"
     outputs_bucket: str = "fsa-smart-crop"
     signing_service_account_email: str = ""
+
+    # Cloud Workflows & Local Subprocess Runtime
     analysis_workflow_name: str = "analysis-workflow"
     render_workflow_name: str = "render-workflow"
+    workflow_mode: Literal["cloud_workflows", "local_subprocess"] = "local_subprocess"
+    local_storage_dir: str = "./.local_data"
+    local_skip_ai: bool = False
+    local_base_url: str = "http://127.0.0.1:8000"
 
     # Vertex AI (Dec 2026 1P Stack — Option B Native Video Director)
     gemini_model: str = "gemini-4-hydrogen"
@@ -341,7 +356,7 @@ class Settings(BaseSettings):
     # Security & Quotas
     auth_mode: Literal["iap", "oidc", "dev_bypass"] = "dev_bypass"
     iap_audience: str = ""
-    oidc_issuer: str | None = None
+    oidc_issuer: str = ""
     oidc_audience: str = ""
     allowed_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     max_upload_bytes: int = 10 * 1024**3  # 10 GiB
@@ -498,53 +513,64 @@ grid_part = types.Part(
 ```python
 @router.get("/jobs/{job_id}/events")
 async def stream_job_events(
-    job_id: UUID,
+    job_id: str,
     request: Request,
-    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-    auth: AuthContext = Depends(get_auth_context),
-    session: AsyncSession = Depends(get_db_session),
+    principal: AuthDep,
+    repo: RepoDep,
+    last_event_id_header: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    last_event_id_query: Annotated[int | None, Query(alias="last_event_id", ge=0)] = None,
+    once: Annotated[bool, Query()] = False,
 ) -> StreamingResponse:
-    repo = JobRepository(session)
-    job = await repo.get_job(job_id=job_id, tenant_id=auth.tenant_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        await repo.require_job(job_id, principal.tenant_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.") from exc
 
-    cursor = int(last_event_id) if (last_event_id and last_event_id.isdigit()) else 0
+    cursor = _resolve_cursor(last_event_id_header, last_event_id_query)
+    session_factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
 
     async def event_generator() -> AsyncIterator[str]:
         nonlocal cursor
         idle_ticks = 0
         while not await request.is_disconnected():
-            events = await repo.list_events_since(job_id=job_id, after_seq=cursor, limit=50)
+            async with session_factory() as stream_session:
+                events = await JobRepository(stream_session).list_events_since(
+                    job_id, after_seq=cursor, limit=50
+                )
             if events:
                 idle_ticks = 0
                 for ev in events:
                     cursor = ev.seq
-                    data = json.dumps({
-                        "seq": ev.seq,
-                        "job_id": str(job_id),
-                        "event_type": ev.event_type,
-                        "status": ev.status,
-                        "stage": ev.stage,
-                        "progress_pct": ev.progress_pct,
-                        "message": ev.message,
-                        "payload": ev.payload,
-                        "created_at": ev.created_at.isoformat(),
-                    })
-                    yield f"id: {ev.seq}\nevent: {ev.event_type}\ndata: {data}\n\n"
-                    if ev.status in TERMINAL_STATUSES and ev.event_type == "job_status":
+                    payload = JobEventPayload(
+                        seq=ev.seq,
+                        job_id=job_id,
+                        event_type=ev.event_type,
+                        status=JobStatus(ev.status),
+                        stage=ev.stage,
+                        progress_pct=ev.progress_pct,
+                        message=ev.message,
+                        payload=dict(ev.payload or {}),
+                        created_at=ev.created_at,
+                    )
+                    yield f"id: {ev.seq}\nevent: {ev.event_type}\ndata: {payload.model_dump_json()}\n\n"
+                    if ev.status in TERMINAL_STATUSES and ev.event_type in ("job_status", "job_error"):
                         return
+                if once:
+                    return
             else:
+                if once:
+                    yield ": keepalive\n\n"
+                    return
                 idle_ticks += 1
-                if idle_ticks >= 15:
+                if idle_ticks >= 30:
                     idle_ticks = 0
                     yield ": keepalive\n\n"
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.5)
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 ```
 
@@ -565,12 +591,12 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401`), per-tenant rate 
 |---|---|---|---|
 | `GET /healthz` | None | `200 {"status": "ok"}` | Unauthenticated liveness probe. |
 | `GET /readyz` | None | `200 {"db": "ok", "gcs": "ok"}` / `503` | Verifies `SELECT 1` on DB and GCS reachability. |
-| `GET /api/v1/demos` | None | `200 {"demos": [DemoItem]}` | Server-allowlisted `demos/` catalog only; zero raw `gs://` URIs exposed. |
+| `GET /api/v1/demos` | None | `200 {"demos": [DemoItem]}` | Server-allowlisted `sample/` catalog only; zero raw `gs://` URIs exposed. |
 | `POST /api/v1/jobs` | `CreateJobRequest` (`extra="forbid"`) | `UPLOAD`: `201 CreateJobResponse` (`upload_url`, `upload_headers`, `expires_at`); `DEMO`: `202 CreateJobResponse` (`QUEUED_ANALYSIS`) | Validates MIME (`mp4/mov/webm/mkv`), `size_bytes <= 10 GiB` (`413`), active tenant jobs `< limit` (`429`). Signs `x-goog-content-length-range: 1,{declared_bytes}`. |
 | `POST /api/v1/jobs/{job_id}/upload-complete` | Empty body | `202 {"job_id", "status": "QUEUED_ANALYSIS"}` | Requires `PENDING_UPLOAD` (`409`). Verifies GCS existence, `blob.size == declared_bytes`, and magic bytes (`ftyp`/`moov` at `4..8` or EBML `\x1a\x45\xdf\xa3` at `0..4`) (`422`). Launches `analysis-workflow`. |
 | `GET /api/v1/jobs` | Query: `cursor?`, `limit=20` (`<=100`), `status?`, `content_preset?`, `q?` | `200 JobListResponse` | Tenant-scoped, excludes soft-deleted rows, sorted `created_at DESC`. |
 | `GET /api/v1/jobs/{job_id}` | None | `200 JobDetail` | `404` if missing or wrong tenant. |
-| `GET /api/v1/jobs/{job_id}/events` | Header `Last-Event-ID?` | `200 text/event-stream` (`job_status`, `stage_progress`, `job_error`, `: keepalive`) | Replays `seq > Last-Event-ID`; JSON `data:` includes `event_type` and `job_id`. |
+| `GET /api/v1/jobs/{job_id}/events` | Header `Last-Event-ID?`; Query `last_event_id?`, `once?` | `200 text/event-stream` (`job_status`, `stage_progress`, `job_error`, `: keepalive`) | Replays `seq > cursor`; JSON `data:` includes `event_type` and `job_id`. |
 | `GET /api/v1/jobs/{job_id}/edl` | Query: `version?` | `200 EdlResponse` | Mints fresh 15-min V4 GET URLs dynamically on every call (`US-11`). |
 | `PUT /api/v1/jobs/{job_id}/edl` | Header `If-Match: {edl_version}`; Body: `EdlUpdateRequest` (`extra="forbid"`) | `200 {"edl_version": v+1, "segments": [...]}` | `409` if `If-Match != active_edl_version`; `422` on invalid framing/bounds. Recomputes Stage 3 `preview_path`; never accepts `video_url`, paths, or `media_profile`. |
 | `POST /api/v1/jobs/{job_id}/render` | Header `Idempotency-Key`; Body: `RenderTriggerRequest` (`extra="forbid"`) | `202 RenderTriggerResponse` (`QUEUED_RENDER`) | Allowed from `AWAITING_AUDIT`, `COMPLETED`, or `FAILED` (with `track_registry_gcs IS NOT NULL`). Duplicate `(job_id, idempotency_key)` returns existing `render_run_id`. `409` if already rendering. |
@@ -589,24 +615,30 @@ Implements the exact four tables from `02_global_tdd.md` Section 5.3 (`jobs`, `e
 
 ### 6.3 Cloud Workflows Specifications (`backend/workflows/`)
 
-Both workflow files live under `backend/workflows/` and are validated with `yaml.safe_load` in CI (using strict YAML block sequences with unquoted `${...}` expressions):
+Both workflow files live under `backend/workflows/` and pass `yaml.safe_load` in CI (using strict YAML block sequences with unquoted `${...}` expressions):
 - **`backend/workflows/analysis_workflow.yaml`**: Two-step Option B workflow:
-  1. Checks GCS checkpoint `artifacts/{job_id}/media_manifest.json`; runs Cloud Run Job `stage0-probe` (`python -m worker.cli stage0 --job-id ${job_id} --input ${source_gcs_uri} --upload-gcs`) only if absent.
-  2. Runs Cloud Run Job `stage2-video-director` (`python -m worker.cli stage2 --job-id ${job_id} --input ${source_gcs_uri} --source-gcs-uri ${source_gcs_uri} --preset ${content_preset} --smoothing ${smoothing_preset} --aspect ${target_aspect} --from-gcs --upload-gcs`).
-  3. Zero `chirp_3` or `MediaPipe` steps; structured `sys.log` on `except:` before re-raising.
+  1. Checks GCS checkpoint `artifacts/{job_id}/media_manifest.json`; runs Cloud Run Job `stage0-probe` (`python -m worker.cli stage0 --job-id ${job_id} --tenant-id ${tenant_id} --input ${source_gcs_uri} --upload-gcs --sync-db`) only if absent.
+  2. Runs Cloud Run Job `stage2-video-director` (`python -m worker.cli stage2 --job-id ${job_id} --tenant-id ${tenant_id} --input ${source_gcs_uri} --source-gcs-uri ${source_gcs_uri} --preset ${content_preset} --smoothing ${smoothing_preset} --aspect ${target_aspect} --from-gcs --upload-gcs --sync-db`).
+  3. On `except:`, logs structured error telemetry and invokes `worker.cli mark-failed --job-id ${job_id} --tenant-id ${tenant_id} --error-code WORKFLOW_FAILED --error-message ${err.message} --sync-db` before re-raising.
 - **`backend/workflows/render_workflow.yaml`**: Air Gap render workflow:
-  1. Routes `duration_sec <= 600` to `render-single` (`taskCount: 1`) on `stage3-4-render-map`.
-  2. Routes `duration_sec > 600` to `render-map` (`taskCount: ${task_count}`) on `stage3-4-render-map`, followed by `render-reduce` (`taskCount: 1`) on `stage4-render-reduce`.
+  1. Routes `duration_sec <= 600` to `render-single` (`taskCount: 1`, `--tenant-id ${tenant_id}`, `--sync-db`) on `stage3-4-render-map`.
+  2. Routes `duration_sec > 600` to `render-map` (`taskCount: ${task_count}`, `--tenant-id ${tenant_id}`, `--sync-db`) on `stage3-4-render-map`, followed by `render-reduce` (`taskCount: 1`, `--tenant-id ${tenant_id}`, `--sync-db`) on `stage4-render-reduce`.
+  3. On `except:`, invokes `worker.cli mark-failed --job-id ${job_id} --tenant-id ${tenant_id} --render-run-id ${render_run_id} --error-code WORKFLOW_FAILED --error-message ${err.message} --sync-db` before re-raising (preserving `last_good_render_id`).
 
-### 6.4 Cloud Run Jobs Worker CLI Contract (`backend/worker/cli.py`)
+### 6.4 Cloud Run Jobs Worker CLI & Control-Plane Bridge (`backend/worker/cli.py`, `db_reporter.py`, `local_runtime.py`)
 
 Subcommands:
 - `run-local --input <path> --output <path> [--preset ...] [--smoothing ...] [--aspect ...] [--video-fps ...] [--skip-ai] [--work-dir ...]`
-- `stage0 --job-id <id> --input <path|gs://> [--work-dir ...] [--upload-gcs]`
-- `stage2 --job-id <id> --input <path|gs://> [--source-gcs-uri <gs://>] [--preset ...] [--smoothing ...] [--aspect ...] [--video-fps ...] [--skip-ai] [--from-gcs] [--upload-gcs]`
-- `render-single --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--output <path>] [--output-gcs-uri <gs://>] [--from-gcs]`
-- `render-map --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--from-gcs] [--upload-gcs]` (reads `CLOUD_RUN_TASK_INDEX` / `CLOUD_RUN_TASK_COUNT`)
-- `render-reduce --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--output <path>] [--output-gcs-uri <gs://>] [--from-gcs]`
+- `stage0 --job-id <id> --input <path|gs://> [--tenant-id <id>] [--work-dir ...] [--local-root <dir>] [--upload-gcs] [--sync-db]`
+- `stage2 --job-id <id> --input <path|gs://> [--tenant-id <id>] [--source-gcs-uri <gs://>] [--preset ...] [--smoothing ...] [--aspect ...] [--video-fps ...] [--skip-ai] [--from-gcs] [--upload-gcs] [--local-root <dir>] [--sync-db]`
+- `render-single --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--tenant-id <id>] [--output <path>] [--output-gcs-uri <gs://>] [--from-gcs] [--local-root <dir>] [--sync-db]`
+- `render-map --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--tenant-id <id>] [--from-gcs] [--upload-gcs] [--local-root <dir>] [--sync-db]` (reads `CLOUD_RUN_TASK_INDEX` / `CLOUD_RUN_TASK_COUNT`)
+- `render-reduce --job-id <id> --render-run-id <id> --edl-version <int> --input <path|gs://> [--tenant-id <id>] [--output <path>] [--output-gcs-uri <gs://>] [--from-gcs] [--local-root <dir>] [--sync-db]`
+- `mark-failed --job-id <id> --tenant-id <id> --error-code <code> --error-message <msg> [--render-run-id <id>] [--sync-db]`
+
+**Database & SSE Bridge (`worker/db_reporter.py`):** When `--sync-db` is active, each stage persists transitions and `JobEventRow` SSE records directly through `JobRepository`: `report_stage0_started` (`10%`), `report_stage0_complete` (`35%`), `report_stage2_started` (`45%`), `report_stage2_complete` (`EdlVersionRow v1` + `AWAITING_AUDIT`, `100%`), `report_render_started` (idempotent across concurrent Map tasks, `15%`), `report_render_complete` (`last_good_render_id` + `COMPLETED`, `100%`), and `report_failure` (on `except:` or `mark-failed`, preserving `last_good_render_id`).
+
+**Local Subprocess Runtime (`app/services/local_runtime.py` + `app/api/v1/local_storage.py`):** When `ENVIRONMENT=local` and `WORKFLOW_MODE=local_subprocess`, `create_app()` wires `LocalDiskStorageService` (HMAC-SHA256 signed upload/download tokens, traversal guard, on-disk size/magic-byte checks), `LocalSubprocessOrchestrator` (spawns real `worker.cli` subprocesses with `--sync-db --local-root` and graceful `shutdown()`), and mounts `/api/v1/local-storage/*` for GCS-compatible resumable uploads and downloads. In `staging` and `prod`, `local_storage.router` never mounts (`404`).
 
 ---
 
@@ -633,7 +665,7 @@ Subcommands:
 |---|---|---|
 | **1. Unit (`-m unit`)** | `uv run pytest tests/unit -v` | Zero cloud creds, zero FFmpeg. Tests config safety validators, state-machine guards, `CameraPathSolver`, Option B `stage2_video_director` (4×3 grid, `[0..1000]` normalization, `SPLIT_SCREEN_2UP` guard, timeout/fallback), `map_reduce` chunking, and AST guard forbidding `google.cloud.videointelligence`, `mediapipe`, and `google.cloud.speech` imports in `app/` and `worker/`. |
 | **2. API & Security (`-m api`)** | `uv run pytest tests/api -v` | `httpx.AsyncClient(transport=ASGITransport(app=app))` on SQLite WAL + `FakeGcsSigner` + `FakeWorkflowsClient` (never binds `0.0.0.0`). Tests `401` unauth / `alg: none` / expired JWT, `404` cross-tenant isolation, `429` rate limit, security headers, `422` SSRF (`video_url`/`source_gs_url`), `413` size cap, `If-Match` `409`, `Idempotency-Key` deduplication, Air Gap re-render (`0` analysis calls), SSE `Last-Event-ID` replay, and `/readyz` `503`. |
-| **3. 10-Case Synthetic Media (`-m media`)** | `uv run pytest tests/golden -v` | Live FFmpeg synthetic fixtures in `tmp_path` covering rotation + SAR, VFR + `start_pts` offset, 10-bit PQ & HLG HDR -> BT.709, pillarboxed `cropdetect`, Opus/PCM/silent audio, narrow `9:20` source, 3,000-keyframe trajectory, all 6 `FramingMode`s + `+faststart`, and `N=3` Map-Reduce concat parity (`< 20 ms` A/V drift). |
+| **3. 10-Case Synthetic Media (`-m media`)** | `uv run pytest tests/media -v` | Live FFmpeg synthetic fixtures in `tmp_path` covering rotation + SAR, VFR + `start_pts` offset, 10-bit PQ & HLG HDR -> BT.709, pillarboxed `cropdetect`, Opus/PCM/silent audio, narrow `9:20` source, 3,000-keyframe trajectory, all 6 `FramingMode`s + `+faststart`, and `N=3` Map-Reduce concat parity (`< 20 ms` A/V drift). |
 | **4. Staging E2E** | Cloud Run Staging (`fsa-smart-crop`) | Full resumable upload -> `analysis-workflow` -> HITL `PUT /edl` -> `render-workflow` -> Air Gap re-render -> download; plus 60-min archive TCO verification. |
 
 ### 8.2 Engineering Boundaries (Always / Ask First / Never)
@@ -659,7 +691,7 @@ Subcommands:
 |---|---|---|
 | Static Quality & YAML | `0` `ruff` errors, `0` `mypy --strict` errors, `0` deprecated/retired imports, `yaml.safe_load` passes on both workflows | CI lint/typecheck + AST guard + YAML check |
 | Security Regression | `100%` pass on IAP/OIDC auth (`401`), `alg: none` rejection, cross-tenant (`404`), rate limit (`429`), SSRF (`422`), security headers, CORS startup check | `pytest tests/api` |
-| Media & Mastering | `10/10` synthetic FFmpeg cases pass on FFmpeg 7/8/9+; `0` odd dimensions; `moov` before `mdat`; `< 20 ms` Map-Reduce A/V drift | `pytest tests/golden` |
+| Media & Mastering | `10/10` synthetic FFmpeg cases pass on FFmpeg 7/8/9+; `0` odd dimensions; `moov` before `mdat`; `< 20 ms` Map-Reduce A/V drift | `pytest tests/media` |
 | Air Gap Invariant | Re-rendering after `PUT /edl` executes `0` `analysis-workflow` or `gemini-4-hydrogen` calls | Integration test on `POST /render` from `COMPLETED` |
 | Long-Form Performance | 60-min `1080p` archive completes Stage 3–4 Map-Reduce (`N=12`) in `< 10 min` wall clock at `<= 8 GiB` RAM/task | Staging Cloud Run Jobs benchmark |
 | Cost & Telemetry | Every completed job populates `cost_metrics_json` (prompt/cached/output tokens, vCPU-s, USD); typical mixed 240-shot/hr broadcast `<= $2.26/hr` Standard (`$1.95/hr` cached) and `<= $1.36/hr` Batch/Flex (`$1.21/hr` cached) | DB assertion + live Vertex AI metering |
