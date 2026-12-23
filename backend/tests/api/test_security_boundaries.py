@@ -435,6 +435,7 @@ async def test_cross_tenant_isolation_returns_404_on_every_job_route(tmp_path: P
             # Every single job-scoped endpoint MUST return 404 (NEVER 403) to Tenant B
             probes = [
                 client.get(f"/api/v1/jobs/{job_id}", headers=headers_b),
+                client.get(f"/api/v1/jobs/{job_id}/thumbnail", headers=headers_b),
                 client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=headers_b, json={}),
                 client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers_b),
                 client.put(

@@ -74,6 +74,12 @@ class MediaStorageService(Protocol):
 
     def write_json(self, object_path: str, payload: dict[str, Any]) -> None: ...
 
+    def read_bytes(self, object_path: str) -> bytes | None: ...
+
+    def write_bytes(
+        self, object_path: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None: ...
+
     def list_prefix(self, prefix: str) -> list[str]: ...
 
     def delete_prefix(self, prefix: str) -> int: ...
@@ -193,6 +199,18 @@ class GcsMediaStorageService:
             content_type="application/json",
         )
 
+    def read_bytes(self, object_path: str) -> bytes | None:
+        blob = self._bucket().blob(object_path)
+        if not blob.exists():
+            return None
+        return bytes(blob.download_as_bytes())
+
+    def write_bytes(
+        self, object_path: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None:
+        blob = self._bucket().blob(object_path)
+        blob.upload_from_string(data, content_type=content_type)
+
     def list_prefix(self, prefix: str) -> list[str]:
         normalized = prefix.lstrip("/")
         blobs = self._client.list_blobs(
@@ -288,6 +306,15 @@ class InMemoryStorageService:
 
     def write_json(self, object_path: str, payload: dict[str, Any]) -> None:
         self.objects[object_path] = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    def read_bytes(self, object_path: str) -> bytes | None:
+        return self.objects.get(object_path)
+
+    def write_bytes(
+        self, object_path: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None:
+        _ = content_type
+        self.objects[object_path] = data
 
     def list_prefix(self, prefix: str) -> list[str]:
         normalized = prefix.lstrip("/")

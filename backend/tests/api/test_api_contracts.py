@@ -868,3 +868,54 @@ async def test_dynamic_sample_prefix_discovery_and_traversal_safety(
             json={"source_type": "DEMO", "title": "Bad", "demo_id": bad_id},
         )
         assert bad_res.status_code == 404
+
+
+@pytest.mark.api
+async def test_job_thumbnail_direct_and_midpoints_zip_backfill(harness: _AppHarness) -> None:
+    import io
+    import zipfile
+
+    from PIL import Image
+
+    def _make_jpg(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 36), rgb).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    headers = {"X-Dev-Tenant-Id": "tenant-thumbs"}
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Cover Test", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+
+    # Before Stage 0 finishes: thumbnail_url is null and endpoint returns 404
+    pre_list = await harness.client.get("/api/v1/jobs", headers=headers)
+    assert pre_list.json()["items"][0]["thumbnail_url"] is None
+    assert (
+        await harness.client.get(f"/api/v1/jobs/{job_id}/thumbnail", headers=headers)
+    ).status_code == 404
+
+    # Simulate Stage 0 complete with only midpoints.zip (existing job backfill).
+    await _simulate_analysis_complete(harness, job_id=job_id, tenant_id="tenant-thumbs")
+    black_jpg = _make_jpg((0, 0, 0))
+    bright_jpg = _make_jpg((200, 120, 60))
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("shot_0001.jpg", black_jpg)
+        zf.writestr("shot_0002.jpg", bright_jpg)
+    harness.storage.seed_object(f"artifacts/{job_id}/midpoints.zip", zbuf.getvalue())
+
+    post_list = await harness.client.get("/api/v1/jobs", headers=headers)
+    thumb_url = post_list.json()["items"][0]["thumbnail_url"]
+    assert thumb_url == f"/api/v1/jobs/{job_id}/thumbnail"
+
+    # First fetch extracts the non-black shot_0002.jpg and caches artifacts/{job_id}/thumbnail.jpg
+    thumb_res = await harness.client.get(thumb_url, headers=headers)
+    assert thumb_res.status_code == 200
+    assert thumb_res.headers["content-type"] == "image/jpeg"
+    assert thumb_res.headers["cache-control"] == "private, max-age=3600"
+    assert thumb_res.content == bright_jpg
+    assert harness.storage.read_bytes(f"artifacts/{job_id}/thumbnail.jpg") == bright_jpg

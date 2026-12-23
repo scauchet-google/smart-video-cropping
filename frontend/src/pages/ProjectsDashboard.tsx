@@ -80,6 +80,7 @@ export function ProjectsDashboard() {
 
   const [deleteTarget, setDeleteTarget] = useState<JobSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [failedThumbs, setFailedThumbs] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -353,12 +354,20 @@ export function ProjectsDashboard() {
                     to={`/job/${encodeURIComponent(job.job_id)}`}
                     className="relative flex aspect-video items-center justify-center overflow-hidden border-b border-border bg-bg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
                   >
-                    {job.thumbnail_url ? (
+                    {job.thumbnail_url && !failedThumbs.has(job.job_id) ? (
                       <img
                         src={job.thumbnail_url}
                         alt={`Thumbnail for ${job.title}`}
-                        className="h-full w-full object-contain"
+                        className="h-full w-full object-cover"
                         loading="lazy"
+                        onError={() =>
+                          setFailedThumbs((prev) => {
+                            if (prev.has(job.job_id)) return prev;
+                            const next = new Set(prev);
+                            next.add(job.job_id);
+                            return next;
+                          })
+                        }
                       />
                     ) : (
                       <Film className="h-7 w-7 text-fg-muted" aria-hidden="true" />

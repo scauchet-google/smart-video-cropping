@@ -518,6 +518,9 @@ def _sample_shots_single_pass(
     shot_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in shot_specs]
     written_midpoints: set[str] = set()
     zip_handle: zipfile.ZipFile | None = None
+    best_cover_frame: np.ndarray[Any, Any] | None = None
+    best_cover_luma: float = -1.0
+    found_non_black_cover = False
 
     try:
         cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -599,10 +602,29 @@ def _sample_shots_single_pass(
                     if enc_ok:
                         zip_handle.writestr(f"{shot_id}.jpg", encoded.tobytes())
                         written_midpoints.add(shot_id)
+                    if not found_non_black_cover:
+                        luma = float(thumb.mean())
+                        if luma >= 24.0:
+                            best_cover_frame = frame.copy()
+                            best_cover_luma = luma
+                            found_non_black_cover = True
+                        elif luma > best_cover_luma:
+                            best_cover_frame = frame.copy()
+                            best_cover_luma = luma
     finally:
         if zip_handle is not None:
             zip_handle.close()
         cap.release()
+
+    if output_dir is not None and best_cover_frame is not None:
+        cover = cv2.resize(best_cover_frame, (640, 360), interpolation=cv2.INTER_AREA)
+        cov_ok, cov_encoded = cv2.imencode(
+            ".jpg",
+            cover,
+            [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+        )
+        if cov_ok:
+            (output_dir / "thumbnail.jpg").write_bytes(cov_encoded.tobytes())
 
     return [_union_and_guard_boxes(boxes, fallback=fallback) for boxes in shot_boxes]
 

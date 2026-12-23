@@ -384,6 +384,15 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
                         content_type="application/zip",
                     )
 
+            thumb_path = safe_resolve_path(artifacts_dir, "thumbnail.jpg")
+            if thumb_path.is_file() and args.upload_gcs and local_root is None:
+                _upload_file_to_gcs(
+                    thumb_path,
+                    f"{gcs_prefix}/thumbnail.jpg",
+                    settings,
+                    content_type="image/jpeg",
+                )
+
             proxy_path = safe_resolve_path(artifacts_dir, "analysis_proxy.mp4")
             if proxy_path.is_file():
                 proxy_uri = f"{gcs_prefix}/analysis_proxy.mp4"
