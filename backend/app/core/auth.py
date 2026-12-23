@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
 from collections.abc import Mapping
@@ -14,8 +15,11 @@ from google.oauth2 import id_token as google_id_token
 
 from app.core.config import Settings
 
+logger = logging.getLogger(__name__)
+
 IAP_JWK_CERTS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 _SAFE_TENANT_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_GOOGLE_AUTH_REQUEST = GoogleAuthRequest()
 
 
 @dataclass(frozen=True)
@@ -97,24 +101,32 @@ def verify_request_auth(
 
     if settings.auth_mode == "iap":
         if not iap_jwt or not iap_jwt.strip():
+            logger.warning("IAP auth rejected: missing X-Goog-IAP-JWT-Assertion header")
             raise HTTPException(status_code=401, detail="Missing IAP assertion")
         token = iap_jwt.strip()
         header = _decode_jwt_header(token)
         alg = str(header.get("alg", "")).strip()
         if alg.lower() == "none" or alg != "ES256":
+            logger.warning("IAP auth rejected: unsupported JWT alg=%r", alg)
             raise HTTPException(status_code=401, detail="Unsupported IAP JWT algorithm")
         if not settings.iap_audience.strip():
+            logger.warning("IAP auth rejected: IAP_AUDIENCE is not configured")
             raise HTTPException(status_code=401, detail="IAP audience not configured")
         try:
             claims = google_id_token.verify_token(
                 token,
-                GoogleAuthRequest(),
+                _GOOGLE_AUTH_REQUEST,
                 audience=settings.iap_audience,
                 certs_url=IAP_JWK_CERTS_URL,
             )
         except HTTPException:
             raise
         except Exception as exc:
+            logger.warning(
+                "IAP JWT verification failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
             raise HTTPException(status_code=401, detail="Invalid IAP assertion") from exc
         return _validate_claims(claims, expected_issuer="https://cloud.google.com/iap")
 
@@ -123,18 +135,25 @@ def verify_request_auth(
         header = _decode_jwt_header(token)
         alg = str(header.get("alg", "")).strip()
         if alg.lower() == "none" or alg != "RS256":
+            logger.warning("OIDC auth rejected: unsupported JWT alg=%r", alg)
             raise HTTPException(status_code=401, detail="Unsupported OIDC JWT algorithm")
         if not settings.oidc_audience.strip():
+            logger.warning("OIDC auth rejected: OIDC_AUDIENCE is not configured")
             raise HTTPException(status_code=401, detail="OIDC audience not configured")
         try:
             claims = google_id_token.verify_oauth2_token(  # type: ignore[no-untyped-call]
                 token,
-                GoogleAuthRequest(),
+                _GOOGLE_AUTH_REQUEST,
                 audience=settings.oidc_audience,
             )
         except HTTPException:
             raise
         except Exception as exc:
+            logger.warning(
+                "OIDC JWT verification failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
             raise HTTPException(status_code=401, detail="Invalid OIDC bearer token") from exc
         return _validate_claims(claims, expected_issuer=settings.oidc_issuer.strip())
 
