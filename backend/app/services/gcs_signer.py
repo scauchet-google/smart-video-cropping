@@ -74,6 +74,8 @@ class MediaStorageService(Protocol):
 
     def write_json(self, object_path: str, payload: dict[str, Any]) -> None: ...
 
+    def list_prefix(self, prefix: str) -> list[str]: ...
+
     def delete_prefix(self, prefix: str) -> int: ...
 
 
@@ -191,6 +193,17 @@ class GcsMediaStorageService:
             content_type="application/json",
         )
 
+    def list_prefix(self, prefix: str) -> list[str]:
+        normalized = prefix.lstrip("/")
+        blobs = self._client.list_blobs(
+            self._settings.gcs_bucket,
+            prefix=normalized,
+            delimiter="/",
+        )
+        return sorted(
+            str(blob.name) for blob in blobs if blob.name and str(blob.name) != normalized
+        )
+
     def delete_prefix(self, prefix: str) -> int:
         deleted = 0
         for blob in self._client.list_blobs(self._settings.gcs_bucket, prefix=prefix):
@@ -275,6 +288,14 @@ class InMemoryStorageService:
 
     def write_json(self, object_path: str, payload: dict[str, Any]) -> None:
         self.objects[object_path] = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    def list_prefix(self, prefix: str) -> list[str]:
+        normalized = prefix.lstrip("/")
+        return sorted(
+            k
+            for k in self.objects
+            if k.startswith(normalized) and k != normalized and "/" not in k[len(normalized) :]
+        )
 
     def delete_prefix(self, prefix: str) -> int:
         keys = [k for k in self.objects if k.startswith(prefix)]

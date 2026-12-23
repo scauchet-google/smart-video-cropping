@@ -100,7 +100,7 @@ export function SampleClipsDrawer({
               No server sample clips are configured for this environment.
             </p>
           ) : (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="grid max-h-96 grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2">
               {demos.map((demo) => {
                 const isLaunching = launchingDemoId === demo.demo_id;
                 return (
@@ -116,12 +116,16 @@ export function SampleClipsDrawer({
                         <span className="rounded-[var(--radius-sm)] border border-border-strong bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
                           {demo.archetype}
                         </span>
-                        <span className="font-mono tabular-nums">
-                          {formatTimecode(demo.duration_sec)}
-                        </span>
-                        <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                          <Clock className="h-3 w-3" aria-hidden="true" />~{demo.est_seconds}s
-                        </span>
+                        {demo.duration_sec > 0 && (
+                          <span className="font-mono tabular-nums">
+                            {formatTimecode(demo.duration_sec)}
+                          </span>
+                        )}
+                        {demo.est_seconds > 0 && (
+                          <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                            <Clock className="h-3 w-3" aria-hidden="true" />~{demo.est_seconds}s
+                          </span>
+                        )}
                       </div>
                     </div>
 

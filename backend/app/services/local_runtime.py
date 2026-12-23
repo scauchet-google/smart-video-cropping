@@ -209,6 +209,18 @@ class LocalDiskStorageService:
         tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp_path, local_path)
 
+    def list_prefix(self, prefix: str) -> list[str]:
+        cleaned = prefix.strip("/")
+        if not cleaned:
+            return []
+        try:
+            target = self.resolve_local_path(cleaned)
+        except ValueError:
+            return []
+        if not target.is_dir():
+            return []
+        return sorted(f"{cleaned}/{entry.name}" for entry in target.iterdir() if entry.is_file())
+
     def delete_prefix(self, prefix: str) -> int:
         cleaned = prefix.strip("/")
         if not cleaned:

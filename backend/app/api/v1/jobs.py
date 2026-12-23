@@ -45,7 +45,7 @@ from app.models.contracts import (
     UploadCompleteRequest,
     WideFallback,
 )
-from app.services.demo_catalog import resolve_demo
+from app.services.demo_catalog import resolve_demo, sample_mime_type
 
 router = APIRouter(tags=["jobs"])
 
@@ -215,13 +215,13 @@ async def create_job(
             expires_at=signed.expires_at,
         )
 
-    # DEMO job: resolve strictly via server-allowlisted demo catalog.
+    # DEMO job: resolve strictly via server-allowlisted sample/ catalog.
     if payload.demo_id is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="DEMO jobs require demo_id.",
         )
-    resolved = resolve_demo(payload.demo_id)
+    resolved = await asyncio.to_thread(resolve_demo, payload.demo_id, storage)
     if resolved is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo clip not found.")
     demo_item, demo_object_path = resolved
@@ -234,7 +234,7 @@ async def create_job(
         source_type=SourceType.DEMO,
         demo_id=demo_item.demo_id,
         source_gcs_uri=source_gcs_uri,
-        declared_mime="video/mp4",
+        declared_mime=sample_mime_type(demo_object_path),
         declared_bytes=1,
         content_preset=payload.content_preset,
         smoothing_preset=payload.smoothing_preset,

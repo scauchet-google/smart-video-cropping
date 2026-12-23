@@ -829,3 +829,42 @@ async def test_spa_static_serving_traversal_guard_and_api_404(tmp_path: Path) ->
             assert health_res.json() == {"status": "ok"}
     finally:
         await engine.dispose()
+
+
+@pytest.mark.api
+async def test_dynamic_sample_prefix_discovery_and_traversal_safety(
+    harness: _AppHarness,
+) -> None:
+    headers = {"X-Dev-Tenant-Id": "tenant-samples"}
+    harness.storage.seed_object("sample/ForBiggerFun.mp4", b"mp4")
+    harness.storage.seed_object("sample/pixel8.mp4", b"mp4")
+    harness.storage.seed_object("sample/readme.txt", b"ignored")
+    harness.storage.seed_object("sample/nested/hidden.mp4", b"ignored")
+    harness.storage.seed_object("raw/other-tenant/secret.mp4", b"ignored")
+
+    demos_res = await harness.client.get("/api/v1/demos", headers=headers)
+    assert demos_res.status_code == 200
+    demos = demos_res.json()["demos"]
+    by_id = {d["demo_id"]: d for d in demos}
+
+    assert set(by_id) == {"for_bigger_fun", "pixel8"}
+    assert by_id["for_bigger_fun"]["title"] == "For Bigger Fun"
+    assert by_id["for_bigger_fun"]["duration_sec"] == 60.0
+    assert by_id["pixel8"]["title"] == "Pixel8"
+    assert by_id["pixel8"]["archetype"] == "Sample Clip"
+
+    launch_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Pixel 8 Test", "demo_id": "pixel8"},
+    )
+    assert launch_res.status_code == 202
+    assert harness.orchestrator.analysis_calls[-1]["source_gcs_uri"].endswith("/sample/pixel8.mp4")
+
+    for bad_id in ("../raw/other-tenant/secret", "hidden", "readme"):
+        bad_res = await harness.client.post(
+            "/api/v1/jobs",
+            headers=headers,
+            json={"source_type": "DEMO", "title": "Bad", "demo_id": bad_id},
+        )
+        assert bad_res.status_code == 404
