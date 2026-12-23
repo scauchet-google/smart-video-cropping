@@ -312,8 +312,9 @@ def test_defensive_legacy_long_shot_virtual_subwindow_merge(
             ch_idx = prompt_data["chapter_index"]
             s_info = prompt_data["shots"][0]
             sid = s_info["shot_id"]
-            # Emit a clip-relative keyframe at midpoint of each 50s virtual window
-            mid_clip = 0.5 * (s_info["clip_start_sec"] + s_info["clip_end_sec"])
+            # Emit a sampled-frame keyframe near the midpoint of each 50s virtual window
+            sampled_indices = s_info["sampled_frame_indices"]
+            mid_k = int(sampled_indices[len(sampled_indices) // 2])
             x_min = 150 + ch_idx * 200
             out = VideoDirectorChapterOutput(
                 chapter_index=ch_idx,
@@ -326,7 +327,7 @@ def test_defensive_legacy_long_shot_virtual_subwindow_merge(
                         secondary_label="",
                         keyframes=[
                             VideoKeyframeOutput(
-                                time_sec=mid_clip,
+                                frame_index=mid_k,
                                 primary_box=VideoBox1000(
                                     y_min=120, x_min=x_min, y_max=680, x_max=x_min + 220
                                 ),
@@ -370,9 +371,9 @@ def test_defensive_legacy_long_shot_virtual_subwindow_merge(
     assert registry.tracks[0].shot_id == "shot_0001"
     kf_times = [fr.time_sec for fr in registry.tracks[0].frames]
     assert kf_times == sorted(kf_times)
-    assert kf_times[0] == pytest.approx(25.0, abs=0.5)
-    assert kf_times[1] == pytest.approx(75.0, abs=0.5)
-    assert kf_times[2] == pytest.approx(125.0, abs=0.5)
+    assert kf_times[0] == pytest.approx(25.5, abs=0.05)
+    assert kf_times[1] == pytest.approx(75.5, abs=0.05)
+    assert kf_times[2] == pytest.approx(125.5, abs=0.05)
 
     # Plugs cleanly into Stage 3 solve_framing_plan
     solved = solve_framing_plan(manifest, registry, plan)

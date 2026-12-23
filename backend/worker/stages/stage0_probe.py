@@ -13,7 +13,13 @@ from typing import Any
 
 import cv2
 import numpy as np
-from scenedetect import AdaptiveDetector, SceneManager, ThresholdDetector, open_video
+from scenedetect import (
+    AdaptiveDetector,
+    SceneManager,
+    StatsManager,
+    ThresholdDetector,
+    open_video,
+)
 
 from app.core.config import Settings
 from app.models.contracts import (
@@ -678,6 +684,77 @@ def build_analysis_proxy(
     return proxy_path
 
 
+def build_tracking_proxy(
+    input_path: Path,
+    profile: MediaProfile,
+    proxy_path: Path,
+) -> Path:
+    """Build a lightweight 384px-wide CFR H.264 video-only proxy for fast-track refinement."""
+    ffmpeg = _resolve_binary("ffmpeg")
+    proxy_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:V:0",
+        "-vf",
+        "scale=384:-2:flags=fast_bilinear,setsar=1:1",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        profile.target_fps_str,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        "-sn",
+        "-dn",
+        "-movflags",
+        "+faststart",
+        str(proxy_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg tracking proxy build failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    return proxy_path
+
+
+def _shot_motion_score(
+    stats_manager: StatsManager | None,
+    start_frame: int,
+    end_frame: int,
+    fps: float,
+) -> float | None:
+    """Compute 25-fps-normalized 75th-percentile inter-frame luma delta inside a shot."""
+    if stats_manager is None or (end_frame - start_frame) < 3:
+        return None
+    vals: list[float] = []
+    # Skip start_frame so hard-cut transitions do not inflate interior motion.
+    for f_idx in range(start_frame + 1, end_frame):
+        if stats_manager.metrics_exist(f_idx, ["delta_lum"]):
+            raw = stats_manager.get_metrics(f_idx, ["delta_lum"])[0]
+            if raw is not None:
+                vals.append(float(raw))
+    if not vals:
+        return None
+    scale = max(1.0, fps) / 25.0
+    return round(float(np.percentile(vals, 75)) * scale, 3)
+
+
 def detect_shots(
     input_path: Path,
     profile: MediaProfile,
@@ -693,9 +770,11 @@ def detect_shots(
     max_shot_frames = max(1, int(round(max_shot_duration_sec * fps)))
 
     cut_frames: list[int] = []
+    stats_manager: StatsManager | None = None
     try:
         video = open_video(str(input_path))
-        scene_manager = SceneManager()
+        stats_manager = StatsManager()
+        scene_manager = SceneManager(stats_manager)
         scene_manager.add_detector(
             AdaptiveDetector(
                 adaptive_threshold=threshold,
@@ -780,6 +859,7 @@ def detect_shots(
                 end_time=end_time,
                 is_synthetic_boundary=is_synthetic,
                 active_rect=active_rect,
+                motion_score=_shot_motion_score(stats_manager, sf, ef, fps),
             )
         )
 
@@ -821,6 +901,13 @@ def run_stage0(
         )
         if should_build_proxy:
             build_analysis_proxy(input_path, profile, output_dir / "analysis_proxy.mp4")
+
+        has_fast_motion = any(
+            (shot.motion_score or 0.0) >= effective_settings.fast_track_motion_threshold
+            for shot in shots
+        )
+        if effective_settings.enable_fast_track_refinement and has_fast_motion:
+            build_tracking_proxy(input_path, profile, output_dir / "track_proxy.mp4")
 
         manifest_path = output_dir / "media_manifest.json"
         manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
