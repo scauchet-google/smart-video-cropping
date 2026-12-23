@@ -66,6 +66,10 @@ class LocalDiskStorageService:
     def root_dir(self) -> Path:
         return self._root_dir
 
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
     def resolve_local_path(self, object_path: str) -> Path:
         cleaned = object_path.strip("/")
         if not cleaned:
@@ -331,6 +335,8 @@ class LocalSubprocessOrchestrator:
                     str(self._storage_root),
                     "--sync-db",
                 ]
+                if source_gcs_uri.startswith(f"gs://{self._settings.gcs_bucket}/sample/"):
+                    stage2_args.extend(["--source-gcs-uri", source_gcs_uri])
                 if self._settings.local_skip_ai:
                     stage2_args.append("--skip-ai")
                 await self._run_step(exec_id, stage2_args)

@@ -51,7 +51,6 @@ def _write_single_shot(part_path: Path, target_path: Path, data: bytes) -> None:
 @router.post("/local-storage/upload/{token}")
 async def initiate_local_resumable_upload(
     token: str,
-    request: Request,
     storage: StorageDep,
     x_goog_resumable: Annotated[str | None, Header(alias="x-goog-resumable")] = None,
     x_goog_content_length_range: Annotated[
@@ -86,7 +85,7 @@ async def initiate_local_resumable_upload(
     return Response(
         status_code=status.HTTP_200_OK,
         headers={
-            "Location": str(request.url),
+            "Location": f"{local_storage.base_url}/api/v1/local-storage/upload/{token}",
             "Access-Control-Expose-Headers": _EXPOSE_HEADERS,
         },
     )

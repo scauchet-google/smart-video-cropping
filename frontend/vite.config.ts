@@ -7,6 +7,10 @@ import { defineConfig } from "vitest/config";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   const proxyTarget = env.VITE_DEV_API_PROXY || "http://127.0.0.1:8000";
+  const extraAllowedHosts = (env.VITE_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
 
   return {
     plugins: [react(), tailwindcss()],
@@ -17,6 +21,7 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 5173,
+      allowedHosts: ["localhost", "127.0.0.1", ...extraAllowedHosts],
       proxy: {
         "/api": {
           target: proxyTarget,
