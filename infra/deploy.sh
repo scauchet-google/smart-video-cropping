@@ -151,6 +151,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
 
 # Workflows SA bindings
 bind_project_role "serviceAccount:${WORKFLOWS_SA}" "roles/run.jobsExecutorWithOverrides"
+bind_project_role "serviceAccount:${WORKFLOWS_SA}" "roles/run.viewer"
 bind_project_role "serviceAccount:${WORKFLOWS_SA}" "roles/logging.logWriter"
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${WORKFLOWS_SA}" \

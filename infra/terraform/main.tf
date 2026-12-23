@@ -206,6 +206,12 @@ resource "google_project_iam_member" "workflows_run_jobs" {
   member  = "serviceAccount:${google_service_account.workflows.email}"
 }
 
+resource "google_project_iam_member" "workflows_run_viewer" {
+  project = var.project_id
+  role    = "roles/run.viewer"
+  member  = "serviceAccount:${google_service_account.workflows.email}"
+}
+
 resource "google_project_iam_member" "workflows_logging" {
   project = var.project_id
   role    = "roles/logging.logWriter"
