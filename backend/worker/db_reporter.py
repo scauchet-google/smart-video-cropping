@@ -65,8 +65,18 @@ def report_stage0_complete(
     _run_repo_op(settings, _op)
 
 
-def report_stage2_started(settings: Settings, job_id: str, tenant_id: str) -> None:
+def report_stage2_started(
+    settings: Settings,
+    job_id: str,
+    tenant_id: str,
+    *,
+    model_name: str | None = None,
+) -> None:
     """Ensure ANALYZING state and emit STAGE2_DIRECTOR 45% SSE event."""
+    if model_name is None or model_name == "gemini-helium":
+        message = "Running Gemini Helium editorial framing direction."
+    else:
+        message = f"Running {model_name} editorial framing direction."
 
     async def _op(repo: JobRepository) -> None:
         await repo.update_stage_progress(
@@ -74,8 +84,49 @@ def report_stage2_started(settings: Settings, job_id: str, tenant_id: str) -> No
             tenant_id,
             checkpoint_stage="STAGE2_DIRECTOR",
             progress_pct=45,
-            message="Running Gemini 4 Hydrogen editorial framing direction.",
+            message=message,
             ensure_status=JobStatus.ANALYZING,
+        )
+
+    _run_repo_op(settings, _op)
+
+
+def report_stage2_chapter_progress(
+    settings: Settings,
+    job_id: str,
+    tenant_id: str,
+    *,
+    completed_chapters: int,
+    total_chapters: int,
+    completed_shots: int,
+    total_shots: int,
+    resumed: bool = False,
+) -> None:
+    """Emit incremental Stage 2 chapter progress mapped cleanly into [45, 85]."""
+    safe_total_chapters = max(1, total_chapters)
+    safe_completed_chapters = max(0, min(completed_chapters, safe_total_chapters))
+    ratio = safe_completed_chapters / safe_total_chapters
+    progress_pct = max(45, min(85, 45 + int(round(40 * ratio))))
+    message = (
+        f"Directed chapter {safe_completed_chapters}/{safe_total_chapters} "
+        f"({completed_shots}/{total_shots} shots)."
+    )
+
+    async def _op(repo: JobRepository) -> None:
+        await repo.update_stage_progress(
+            job_id,
+            tenant_id,
+            checkpoint_stage="STAGE2_DIRECTOR",
+            progress_pct=progress_pct,
+            message=message,
+            ensure_status=JobStatus.ANALYZING,
+            payload={
+                "completed_chapters": safe_completed_chapters,
+                "total_chapters": safe_total_chapters,
+                "completed_shots": completed_shots,
+                "total_shots": total_shots,
+                "resumed_from_checkpoint": resumed,
+            },
         )
 
     _run_repo_op(settings, _op)

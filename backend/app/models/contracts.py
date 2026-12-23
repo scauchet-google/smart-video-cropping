@@ -238,6 +238,7 @@ class ShotSegment(StrictModel):
     end_frame: int = Field(gt=0)
     start_time: float = Field(ge=0.0)
     end_time: float = Field(gt=0.0)
+    is_synthetic_boundary: bool = False
     active_rect: NormalizedBox = Field(default_factory=_full_frame_box)
     sample_fps: float | None = Field(default=None, gt=0.0)
     som_keyframe_gcs_uri: str | None = None
@@ -268,6 +269,32 @@ class MediaManifest(StrictModel):
     job_id: str = Field(min_length=1)
     media: MediaProfile
     shots: list[ShotSegment] = Field(min_length=1)
+    midpoints_archive_gcs_uri: str | None = None
+    analysis_proxy_gcs_uri: str | None = None
+
+
+class GlobalContextBrief(StrictModel):
+    """Compact global narrative & speaker brief from Stage 2 transcript pre-pass."""
+
+    speakers: list[str] = Field(default_factory=list)
+    topic_summary: str = ""
+    visual_cues: list[str] = Field(default_factory=list)
+    primary_speaker_hint: str | None = None
+
+
+class ChapterCheckpoint(StrictModel):
+    """Per-chapter resumable checkpoint artifact persisted during Stage 2 direction."""
+
+    chapter_index: int = Field(ge=0)
+    shot_ids: list[str] = Field(default_factory=list)
+    video_start_offset: int = Field(ge=0)
+    sample_fps: float = Field(gt=0.0)
+    model_name: str = Field(min_length=1)
+    prompt_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    chapter_output: dict[str, Any] | None = None
+    error_reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +434,7 @@ class FramingPlan(StrictModel):
     content_preset: ContentPreset = ContentPreset.AUTO_DIRECTOR
     smoothing_preset: SmoothingPreset = SmoothingPreset.CINEMATIC
     wide_fallback: WideFallback = WideFallback.FIT_WIDTH_BLUR_PAD
-    source_model: str = "gemini-4-hydrogen"
+    source_model: str = "gemini-helium"
     segments: list[ShotDecision] = Field(min_length=1)
 
 

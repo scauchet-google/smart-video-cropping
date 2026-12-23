@@ -1,3 +1,5 @@
+"""Local disk storage and subprocess worker runtime (gemini-helium / gemini-4-hydrogen)."""
+
 from __future__ import annotations
 
 import asyncio
@@ -250,6 +252,11 @@ class LocalSubprocessOrchestrator:
         env["DATABASE_URL"] = self._settings.database_url
         env["LOCAL_STORAGE_DIR"] = str(self._storage_root)
         env["LOCAL_SKIP_AI"] = "true" if self._settings.local_skip_ai else "false"
+        env["GEMINI_MODEL"] = self._settings.gemini_model
+        env["GEMINI_FALLBACK_MODEL"] = self._settings.gemini_fallback_model
+        env["DIRECTOR_CONCURRENCY"] = str(self._settings.director_concurrency)
+        env["MAX_SHOT_DURATION_SEC"] = str(self._settings.max_shot_duration_sec)
+        env["ENABLE_CONTENT_LAYERS"] = "true" if self._settings.enable_content_layers else "false"
         existing_pp = env.get("PYTHONPATH", "")
         backend_str = str(self._backend_root)
         env["PYTHONPATH"] = f"{backend_str}:{existing_pp}" if existing_pp else backend_str

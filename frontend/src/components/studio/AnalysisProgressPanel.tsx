@@ -130,6 +130,14 @@ export function AnalysisProgressPanel({
   const milestones = isRenderPhase ? RENDER_MILESTONES : ANALYSIS_MILESTONES;
   const activeIndex = resolveMilestoneIndex(job, isRenderPhase);
   const latestEvent = events.length > 0 ? events[events.length - 1] : null;
+  const completedChapters =
+    typeof latestEvent?.payload.completed_chapters === "number"
+      ? latestEvent.payload.completed_chapters
+      : null;
+  const totalChapters =
+    typeof latestEvent?.payload.total_chapters === "number"
+      ? latestEvent.payload.total_chapters
+      : null;
   const completedShots =
     typeof latestEvent?.payload.completed_shots === "number"
       ? latestEvent.payload.completed_shots
@@ -137,6 +145,19 @@ export function AnalysisProgressPanel({
   const totalShots =
     typeof latestEvent?.payload.total_shots === "number" ? latestEvent.payload.total_shots : null;
   const taskCount = job.latest_render_run?.task_count ?? 1;
+
+  const hasChapterProgress = completedChapters !== null && totalChapters !== null;
+  const hasShotProgress = completedShots !== null && totalShots !== null;
+  const progressLabel =
+    hasChapterProgress && hasShotProgress
+      ? `Chapter ${completedChapters} / ${totalChapters} · ${completedShots} / ${totalShots} shots processed`
+      : hasChapterProgress
+        ? `Chapter ${completedChapters} / ${totalChapters} processed`
+        : hasShotProgress
+          ? `${completedShots} / ${totalShots} shots processed`
+          : isRenderPhase && taskCount > 1
+            ? `Map-Reduce across ${taskCount} parallel segments`
+            : (job.checkpoint_stage ?? job.status);
 
   const connColor =
     connectionState === "open"
@@ -173,7 +194,7 @@ export function AnalysisProgressPanel({
                 {latestEvent?.message ??
                   (isRenderPhase
                     ? "Running shot-isolated camera solver and video compositor."
-                    : "Running MediaPipe tracking, speech diarization, and editorial direction.")}
+                    : "Running Gemini Helium video analysis and editorial direction.")}
               </p>
             </div>
 
@@ -201,13 +222,7 @@ export function AnalysisProgressPanel({
           {/* Determinate native progress bar */}
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-fg-secondary">
-                {completedShots !== null && totalShots !== null
-                  ? `${completedShots} / ${totalShots} shots processed`
-                  : isRenderPhase && taskCount > 1
-                    ? `Map-Reduce across ${taskCount} parallel segments`
-                    : (job.checkpoint_stage ?? job.status)}
-              </span>
+              <span className="text-fg-secondary tabular-nums">{progressLabel}</span>
               <span className="font-mono font-medium tabular-nums text-fg">
                 {job.progress_pct}%
               </span>

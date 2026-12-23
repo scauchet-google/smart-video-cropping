@@ -7,10 +7,10 @@ The backend powers the Smart-Cropping Engine V3 Control Plane and Media Worker P
 The backend separates API orchestration from media compute across an immutable Air Gap (`track_registry.json` and versioned `edl_v{N}.json`).
 
 1. **Control Plane (`app/`)**: Stateless FastAPI service that handles IAP/OIDC auth, tenant isolation, rate limits, SQLAlchemy storage, V4 signed URLs, and SSE streams.
-2. **Worker Plane (`worker/`)**: Python CLI that runs Stage 0 probing (`ffprobe`, `PySceneDetect`, `cropdetect`) and Stage 2 Vertex AI `gemini-4-hydrogen` direction. It also executes Stage 3 camera solving and Stage 4 single-pass FFmpeg-OpenCV-FFmpeg compositing.
+2. **Worker Plane (`worker/`)**: Python CLI that runs Stage 0 probing (`ffprobe`, `PySceneDetect`, `<= 60 s` subdivision, single-handle NumPy active-rect + `midpoints.zip`, conditional `480p` `analysis_proxy.mp4`). It also runs Stage 2 Vertex AI `gemini-helium` direction (fallback `gemini-4-hydrogen`), Stage 3 camera solving with synthetic-boundary continuity, and Stage 4 single-pass FFmpeg-OpenCV-FFmpeg compositing.
 3. **Orchestration (`workflows/`)**: Decoupled Cloud Workflows (`analysis_workflow.yaml`, `render_workflow.yaml`) run Cloud Run Jobs in GCP. `LocalSubprocessOrchestrator` runs the same CLI locally.
 
-The V3 architecture removes all dependencies on deprecated Cloud Video Intelligence API, `gemini-2.5-flash`, `mediapipe`, and `google-cloud-speech`.
+The V3 architecture forbids deprecated Cloud Video Intelligence API, `gemini-2.*`, `gemini-3.*`, `mediapipe`, and `google-cloud-speech`.
 
 ## Prerequisites
 
@@ -18,7 +18,7 @@ Install these tools before you run the backend:
 
 - Python `3.13+` (`>=3.12,<3.14`) and `uv`
 - `ffmpeg` and `ffprobe` on `PATH` (compatible with FFmpeg `7.x`, `8.x`, and `9.x`)
-- Google Cloud Application Default Credentials (`gcloud auth application-default login`) for live Vertex AI (`gemini-4-hydrogen` / `gemini-3.8-flash`) and Cloud Storage calls
+- Google Cloud Application Default Credentials (`gcloud auth application-default login`) for live Vertex AI (`gemini-helium` / `gemini-4-hydrogen`) and Cloud Storage calls
 
 ## Environment Variables
 
@@ -31,10 +31,10 @@ Install these tools before you run the backend:
 | `DATABASE_URL` | `sqlite+aiosqlite:///./smart_crop_local.db` | Async SQLAlchemy URL (SQLite WAL locally, PostgreSQL in cloud). |
 | `GCP_PROJECT` | `fsa-smart-crop` | Google Cloud project ID. |
 | `GCP_REGION` | `europe-west1` | Region for Cloud Run and Cloud Workflows. |
-| `VERTEX_LOCATION` | `global` | Vertex AI endpoint location for `gemini-4-hydrogen`. |
+| `VERTEX_LOCATION` | `global` | Vertex AI endpoint location for `gemini-helium` and `gemini-4-hydrogen`. |
 | `GCS_BUCKET` | `fsa-smart-crop` | Default Cloud Storage bucket name. |
 | `RAW_BUCKET` | `fsa-smart-crop` | Bucket for uploaded source videos and allowlisted demos. |
-| `ARTIFACTS_BUCKET` | `fsa-smart-crop` | Bucket for `media_manifest.json`, `track_registry.json`, `edl_v{N}.json`, and map chunks. |
+| `ARTIFACTS_BUCKET` | `fsa-smart-crop` | Bucket for `media_manifest.json`, `midpoints.zip`, `analysis_proxy.mp4`, `chapters/`, `track_registry.json`, `edl_v{N}.json`, and map chunks. |
 | `OUTPUTS_BUCKET` | `fsa-smart-crop` | Bucket for final mastered MP4 outputs. |
 | `SIGNING_SERVICE_ACCOUNT_EMAIL` | `""` | Service account email for IAM `signBlob` V4 URL signing. |
 | `ANALYSIS_WORKFLOW_NAME` | `analysis-workflow` | Cloud Workflows resource name for Phase 1 analysis. |
@@ -43,8 +43,8 @@ Install these tools before you run the backend:
 | `LOCAL_STORAGE_DIR` | `./.local_data` | Root directory for `LocalDiskStorageService` in local mode. |
 | `LOCAL_SKIP_AI` | `false` | Set `true` to use the deterministic fallback without Vertex AI calls. |
 | `LOCAL_BASE_URL` | `http://127.0.0.1:8000` | Base URL for local HMAC-signed upload and download links (set `""` for relative proxy paths). |
-| `GEMINI_MODEL` | `gemini-4-hydrogen` | Primary Vertex AI Video Understanding model. |
-| `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` | Fallback Vertex AI model on transient `429`/`5xx` timeouts. |
+| `GEMINI_MODEL` | `gemini-helium` | Primary Vertex AI Video Understanding model (`gemini-2.*` and `gemini-3.*` forbidden). |
+| `GEMINI_FALLBACK_MODEL` | `gemini-4-hydrogen` | Fallback Vertex AI model on transient `429`/`5xx` timeouts. |
 | `AUTH_MODE` | `dev_bypass` | Auth mode (`dev_bypass` in `local` only; `iap` or `oidc` in `staging`/`prod`). |
 | `IAP_AUDIENCE` | `""` | Expected Cloud IAP JWT audience (required when `AUTH_MODE=iap` outside `local`). |
 | `OIDC_ISSUER` | `""` | Expected OIDC JWT issuer claim. |
@@ -59,7 +59,11 @@ Install these tools before you run the backend:
 | `MAP_REDUCE_THRESHOLD_SEC` | `600` | Duration threshold above which rendering uses Map-Reduce (`> 10 min`). |
 | `MAP_CHUNK_TARGET_SEC` | `300` | Target shot-aligned duration per Map-Reduce chunk (`5 min`). |
 | `MAX_MAP_TASKS` | `24` | Upper limit on parallel Cloud Run Job Map tasks. |
-| `DIRECTOR_CONCURRENCY` | `4` | Maximum concurrent Vertex AI chapter requests. |
+| `DIRECTOR_CONCURRENCY` | `8` | Maximum concurrent Vertex AI chapter requests. |
+| `MAX_SHOT_DURATION_SEC` | `60.0` | Maximum uncut shot length before Stage 0 synthetic subdivision. |
+| `ANALYSIS_PROXY_THRESHOLD_BYTES` | `1887436800` | File size threshold (`~1.8 GiB`) that triggers a `480p` `analysis_proxy.mp4` for Stage 2. |
+| `TRANSCRIPT_PREPASS_MIN_DURATION_SEC` | `300` | Minimum clip duration (`5 min`) that activates the whole-video `TRANSCRIPT` pre-pass. |
+| `ENABLE_CONTENT_LAYERS` | `true` | Enable `google-genai` `VideoMetadataContentLayer` (`FRAMES` / `TRANSCRIPT`) and `MediaProcessing.STATIC`. |
 
 ## Install Dependencies
 
@@ -73,7 +77,7 @@ uv sync --all-groups
 
 Start FastAPI in `local_subprocess` mode to execute real `worker.cli` subprocesses against SQLite WAL and local disk storage.
 
-1. Start the API with live Vertex AI `gemini-4-hydrogen`:
+1. Start the API with live Vertex AI `gemini-helium` (fallback `gemini-4-hydrogen`):
 
    ```bash
    ENVIRONMENT=local WORKFLOW_MODE=local_subprocess LOCAL_SKIP_AI=false \
@@ -109,16 +113,16 @@ Set `LOCAL_BASE_URL=""` when Vite proxies `/api` so local upload and download li
      --work-dir /tmp/smartcrop_work
    ```
 
-   Add `--skip-ai` to use the deterministic fallback without calling Vertex AI. Add `--source-gcs-uri gs://<bucket>/path.mp4` to stream directly from Cloud Storage to `gemini-4-hydrogen`.
+   Add `--skip-ai` to use the deterministic fallback without calling Vertex AI. Add `--source-gcs-uri gs://<bucket>/path.mp4` to stream directly from Cloud Storage to `gemini-helium`.
 
-2. Run individual Cloud Run Job stages directly. Pass `--sync-db` to write status and SSE events via `worker/db_reporter.py`, and `--local-root` to use local disk instead of GCS:
+2. Run individual Cloud Run Job stages directly. Pass `--sync-db` to write status, chapter progress, real `CostMetrics`, and SSE events via `worker/db_reporter.py`, and `--local-root` to use local disk instead of GCS. When `source_gcs_uri` (or `analysis_proxy_gcs_uri`) and `midpoints.zip` exist, `stage2` skips downloading the source video completely and resumes from `artifacts/{job_id}/chapters/ch_XXXX.json` checkpoints:
 
    ```bash
-   # Stage 0: Probe, PySceneDetect, and cropdetect
+   # Stage 0: Probe, PySceneDetect (<=60s subdivision), single-handle NumPy active-rect + midpoints.zip, conditional 480p proxy
    uv run python -m worker.cli stage0 \
      --job-id "$JOB_ID" --tenant-id dev-local --input "$SOURCE_URI" --local-root ./.local_data --sync-db
 
-   # Stage 2 + Stage 3: Gemini 4 Hydrogen Video Director and camera path solve
+   # Stage 2 + Stage 3: Gemini Helium Video Director (content_layers + chapter checkpoints) and camera path solve
    uv run python -m worker.cli stage2 \
      --job-id "$JOB_ID" --tenant-id dev-local --input "$SOURCE_URI" --local-root ./.local_data --sync-db
 
