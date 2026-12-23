@@ -243,6 +243,7 @@ class ShotSegment(StrictModel):
     sample_fps: float | None = Field(default=None, gt=0.0)
     som_keyframe_gcs_uri: str | None = None
     content_signals: ScreenMetrics | None = None
+    motion_score: float | None = Field(default=None, ge=0.0)
     track_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -271,6 +272,7 @@ class MediaManifest(StrictModel):
     shots: list[ShotSegment] = Field(min_length=1)
     midpoints_archive_gcs_uri: str | None = None
     analysis_proxy_gcs_uri: str | None = None
+    tracking_proxy_gcs_uri: str | None = None
 
 
 class GlobalContextBrief(StrictModel):

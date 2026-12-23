@@ -189,6 +189,7 @@ def _install_fake_stages(
         genai_client: object | None = None,
         midpoints_zip_path: Path | None = None,
         checkpoint_dir: Path | None = None,
+        resolve_tracking_video: object | None = None,
         on_chapter_done: object | None = None,
         on_checkpoint_written: object | None = None,
     ) -> tuple[TrackRegistry, FramingPlan, CostMetrics]:
@@ -201,6 +202,7 @@ def _install_fake_stages(
             genai_client,
             midpoints_zip_path,
             checkpoint_dir,
+            resolve_tracking_video,
             on_chapter_done,
             on_checkpoint_written,
         )

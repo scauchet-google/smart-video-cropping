@@ -262,6 +262,8 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
 
         midpoints_candidate = safe_resolve_path(work_dir, "midpoints.zip")
         midpoints_zip = midpoints_candidate if midpoints_candidate.is_file() else None
+        track_proxy_candidate = safe_resolve_path(work_dir, "track_proxy.mp4")
+        local_track_video = track_proxy_candidate if track_proxy_candidate.is_file() else input_path
         chapters_dir = safe_resolve_path(work_dir, "chapters")
         chapters_dir.mkdir(parents=True, exist_ok=True)
 
@@ -282,6 +284,7 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
             skip_ai=args.skip_ai,
             midpoints_zip_path=midpoints_zip,
             checkpoint_dir=chapters_dir,
+            resolve_tracking_video=lambda: local_track_video,
         )
         _write_json_atomic(
             safe_resolve_path(work_dir, "track_registry.json"),
@@ -401,6 +404,18 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
                     _upload_file_to_gcs(
                         proxy_path,
                         proxy_uri,
+                        settings,
+                        content_type="video/mp4",
+                    )
+
+            track_proxy_path = safe_resolve_path(artifacts_dir, "track_proxy.mp4")
+            if track_proxy_path.is_file():
+                track_proxy_uri = f"{gcs_prefix}/track_proxy.mp4"
+                manifest = manifest.model_copy(update={"tracking_proxy_gcs_uri": track_proxy_uri})
+                if args.upload_gcs and local_root is None:
+                    _upload_file_to_gcs(
+                        track_proxy_path,
+                        track_proxy_uri,
                         settings,
                         content_type="video/mp4",
                     )
@@ -528,6 +543,36 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
                         resumed=event.resumed,
                     )
 
+            cached_track_video: list[Path | None] = []
+
+            def _resolve_tracking_video() -> Path | None:
+                if cached_track_video:
+                    return cached_track_video[0]
+                resolved: Path | None = None
+                local_tp = safe_resolve_path(artifacts_dir, "track_proxy.mp4")
+                if local_tp.is_file():
+                    resolved = local_tp
+                elif manifest.tracking_proxy_gcs_uri:
+                    resolved = _download_binary_if_gcs(
+                        manifest.tracking_proxy_gcs_uri,
+                        work_dir,
+                        "track_proxy.mp4",
+                        settings,
+                        local_root=local_root,
+                    )
+                elif manifest.analysis_proxy_gcs_uri:
+                    resolved = _download_binary_if_gcs(
+                        manifest.analysis_proxy_gcs_uri,
+                        work_dir,
+                        "analysis_proxy.mp4",
+                        settings,
+                        local_root=local_root,
+                    )
+                elif input_path is not None and input_path.is_file():
+                    resolved = input_path
+                cached_track_video.append(resolved)
+                return resolved
+
             registry, plan, cost_metrics = run_gemini_video_director_with_metrics(
                 input_path,
                 manifest,
@@ -540,6 +585,7 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
                 skip_ai=args.skip_ai,
                 midpoints_zip_path=midpoints_zip,
                 checkpoint_dir=chapters_dir,
+                resolve_tracking_video=_resolve_tracking_video,
                 on_chapter_done=_on_chapter_done if args.sync_db else None,
                 on_checkpoint_written=(
                     _on_checkpoint_written if (args.upload_gcs and local_root is None) else None

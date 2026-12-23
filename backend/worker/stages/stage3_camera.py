@@ -38,7 +38,7 @@ class SolverParams:
 PRESET_PARAMS: dict[SmoothingPreset, SolverParams] = {
     SmoothingPreset.LOCKED: SolverParams(0.14, 8, 0.45, 0.30, 0.80, 0.06, 0.00),
     SmoothingPreset.CINEMATIC: SolverParams(0.10, 5, 0.85, 0.65, 1.80, 0.05, 0.12),
-    SmoothingPreset.RESPONSIVE: SolverParams(0.04, 2, 2.20, 1.80, 6.00, 0.00, 0.20),
+    SmoothingPreset.RESPONSIVE: SolverParams(0.02, 1, 2.20, 3.00, 12.00, 0.00, 0.20),
 }
 
 
@@ -67,16 +67,16 @@ def apply_deadzone_hysteresis(
 
 
 def clamp_slew(arr: NDArray[np.float64], max_step: float) -> NDArray[np.float64]:
-    """Two-pass symmetric velocity clamp preserving zero-phase symmetry."""
+    """Zero-phase symmetric velocity clamp via averaged forward and backward passes."""
     if len(arr) <= 1 or max_step <= 0.0:
         return arr.copy()
     fwd = arr.copy()
     for i in range(1, len(fwd)):
         fwd[i] = float(np.clip(fwd[i], fwd[i - 1] - max_step, fwd[i - 1] + max_step))
-    bwd = fwd.copy()
+    bwd = arr.copy()
     for i in range(len(bwd) - 2, -1, -1):
         bwd[i] = float(np.clip(bwd[i], bwd[i + 1] - max_step, bwd[i + 1] + max_step))
-    return bwd
+    return np.asarray(0.5 * (fwd + bwd), dtype=np.float64)
 
 
 def _clamp_acceleration(arr: NDArray[np.float64], max_accel_step: float) -> NDArray[np.float64]:

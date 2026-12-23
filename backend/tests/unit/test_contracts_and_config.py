@@ -53,6 +53,8 @@ def test_settings_live_project_defaults() -> None:
     assert cfg.analysis_proxy_threshold_bytes == 1_800 * 1024 * 1024
     assert cfg.transcript_prepass_min_duration_sec == 300
     assert cfg.enable_content_layers is True
+    assert cfg.enable_fast_track_refinement is True
+    assert cfg.fast_track_motion_threshold == 5.0
     assert cfg.environment == "local"
     assert cfg.database_url == "sqlite+aiosqlite:///./smart_crop_local.db"
     assert cfg.rate_limit_rpm == 120
