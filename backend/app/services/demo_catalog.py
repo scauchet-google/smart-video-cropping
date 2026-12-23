@@ -1,8 +1,30 @@
 from __future__ import annotations
 
-from app.models.contracts import DemoItem
+import hashlib
+import logging
+import re
+from pathlib import PurePosixPath
 
-_DEMO_CATALOG: tuple[tuple[DemoItem, str], ...] = (
+from app.models.contracts import DemoItem
+from app.services.gcs_signer import MediaStorageService
+
+logger = logging.getLogger(__name__)
+
+SAMPLE_PREFIX = "sample/"
+
+_ALLOWED_SAMPLE_EXTS: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+}
+
+_SAFE_SAMPLE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+_SLUG_INVALID_RE = re.compile(r"[^a-z0-9]+")
+_CAMEL_SPLIT_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_SPLIT_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+_CURATED_DEMOS: tuple[tuple[DemoItem, str], ...] = (
     (
         DemoItem(
             demo_id="for_bigger_fun",
@@ -38,16 +60,130 @@ _DEMO_CATALOG: tuple[tuple[DemoItem, str], ...] = (
     ),
 )
 
-_DEMO_BY_ID: dict[str, tuple[DemoItem, str]] = {
-    item.demo_id: (item, gcs_path) for item, gcs_path in _DEMO_CATALOG
+_CURATED_BY_ID: dict[str, tuple[DemoItem, str]] = {
+    item.demo_id: (item, gcs_path) for item, gcs_path in _CURATED_DEMOS
+}
+_CURATED_BY_PATH: dict[str, tuple[DemoItem, str]] = {
+    gcs_path: (item, gcs_path) for item, gcs_path in _CURATED_DEMOS
 }
 
 
-def list_demos() -> list[DemoItem]:
-    """Return the server-allowlisted demo clips catalog (zero raw gs:// URIs)."""
-    return [item for item, _ in _DEMO_CATALOG]
+def sample_mime_type(object_path: str) -> str:
+    """Return canonical MIME type for an allowlisted sample object path."""
+    ext = PurePosixPath(object_path).suffix.lower()
+    return _ALLOWED_SAMPLE_EXTS.get(ext, "video/mp4")
 
 
-def resolve_demo(demo_id: str) -> tuple[DemoItem, str] | None:
-    """Resolve an allowlisted demo_id to (DemoItem, relative_gcs_object_path)."""
-    return _DEMO_BY_ID.get(demo_id)
+def _slug_for_filename(filename: str) -> str:
+    stem = PurePosixPath(filename).stem
+    slug = _SLUG_INVALID_RE.sub("_", stem.lower()).strip("_") or "sample_clip"
+    if len(slug) <= 64:
+        return slug
+    digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:8]
+    return f"{slug[:55].rstrip('_')}_{digest}"
+
+
+def _title_for_filename(filename: str) -> str:
+    stem = PurePosixPath(filename).stem
+    spaced = stem.replace("_", " ").replace("-", " ")
+    spaced = _CAMEL_SPLIT_2.sub(r"\1 \2", spaced)
+    spaced = _CAMEL_SPLIT_1.sub(r"\1 \2", spaced)
+    words = [w for w in spaced.split() if w]
+    if not words:
+        return filename
+    formatted = [w if w.isupper() and len(w) <= 4 else w[0].upper() + w[1:] for w in words]
+    return " ".join(formatted)
+
+
+def _validate_sample_object_path(object_path: str) -> str | None:
+    """Return normalized `sample/<filename>` if strictly valid, else None."""
+    if not object_path.startswith(SAMPLE_PREFIX):
+        return None
+    filename = object_path[len(SAMPLE_PREFIX) :]
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    if not _SAFE_SAMPLE_FILENAME_RE.match(filename):
+        return None
+    ext = PurePosixPath(filename).suffix.lower()
+    if ext not in _ALLOWED_SAMPLE_EXTS:
+        return None
+    return f"{SAMPLE_PREFIX}{filename}"
+
+
+def _discover_sample_catalog(storage: MediaStorageService | None) -> list[tuple[DemoItem, str]]:
+    """List direct media files under `sample/` and overlay curated metadata."""
+    if storage is None:
+        return list(_CURATED_DEMOS)
+
+    try:
+        raw_paths = storage.list_prefix(SAMPLE_PREFIX)
+    except Exception as exc:
+        logger.warning(
+            "Failed to list %s prefix from storage (%s): %s", SAMPLE_PREFIX, type(exc).__name__, exc
+        )
+        return list(_CURATED_DEMOS)
+
+    curated_entries: list[tuple[DemoItem, str]] = []
+    discovered_entries: list[tuple[DemoItem, str]] = []
+    seen_ids: set[str] = set()
+
+    for raw_path in raw_paths:
+        safe_path = _validate_sample_object_path(raw_path)
+        if safe_path is None:
+            continue
+        curated = _CURATED_BY_PATH.get(safe_path)
+        if curated is not None:
+            item, path = curated
+            if item.demo_id not in seen_ids:
+                seen_ids.add(item.demo_id)
+                curated_entries.append((item, path))
+            continue
+
+        filename = safe_path[len(SAMPLE_PREFIX) :]
+        demo_id = _slug_for_filename(filename)
+        if demo_id in seen_ids:
+            digest = hashlib.sha256(filename.encode("utf-8")).hexdigest()[:6]
+            demo_id = f"{demo_id[:57].rstrip('_')}_{digest}"
+        seen_ids.add(demo_id)
+        discovered_entries.append(
+            (
+                DemoItem(
+                    demo_id=demo_id,
+                    title=_title_for_filename(filename),
+                    archetype="Sample Clip",
+                    duration_sec=0.0,
+                    est_seconds=0.0,
+                    thumbnail_url=None,
+                ),
+                safe_path,
+            )
+        )
+
+    if not curated_entries and not discovered_entries:
+        return list(_CURATED_DEMOS)
+
+    curated_order = {path: idx for idx, (_, path) in enumerate(_CURATED_DEMOS)}
+    curated_entries.sort(key=lambda pair: curated_order.get(pair[1], 999))
+    discovered_entries.sort(key=lambda pair: pair[0].title.lower())
+    return curated_entries + discovered_entries
+
+
+def list_demos(storage: MediaStorageService | None = None) -> list[DemoItem]:
+    """Return server-allowlisted demo clips discovered under `sample/` (zero raw gs:// URIs)."""
+    return [item for item, _ in _discover_sample_catalog(storage)]
+
+
+def resolve_demo(
+    demo_id: str,
+    storage: MediaStorageService | None = None,
+) -> tuple[DemoItem, str] | None:
+    """Resolve a demo_id strictly against curated or verified `sample/` objects."""
+    curated = _CURATED_BY_ID.get(demo_id)
+    if curated is not None:
+        return curated
+    if storage is None:
+        return None
+    for item, path in _discover_sample_catalog(storage):
+        if item.demo_id == demo_id:
+            return item, path
+    return None

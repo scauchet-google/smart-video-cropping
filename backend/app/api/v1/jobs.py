@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import math
 import re
 import uuid
+import zipfile
 from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response, status
+from PIL import Image, ImageStat
 
 from app.api.v1.deps import (
     AuthDep,
@@ -45,7 +49,8 @@ from app.models.contracts import (
     UploadCompleteRequest,
     WideFallback,
 )
-from app.services.demo_catalog import resolve_demo
+from app.services.demo_catalog import resolve_demo, sample_mime_type
+from app.services.gcs_signer import MediaStorageService
 
 router = APIRouter(tags=["jobs"])
 
@@ -103,7 +108,7 @@ def _to_job_summary(row: JobRow) -> JobSummary:
         duration_sec=row.duration_sec,
         active_edl_version=row.active_edl_version,
         progress_pct=row.progress_pct,
-        thumbnail_url=None,
+        thumbnail_url=f"/api/v1/jobs/{row.id}/thumbnail" if row.media_manifest_gcs else None,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -215,13 +220,13 @@ async def create_job(
             expires_at=signed.expires_at,
         )
 
-    # DEMO job: resolve strictly via server-allowlisted demo catalog.
+    # DEMO job: resolve strictly via server-allowlisted sample/ catalog.
     if payload.demo_id is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="DEMO jobs require demo_id.",
         )
-    resolved = resolve_demo(payload.demo_id)
+    resolved = await asyncio.to_thread(resolve_demo, payload.demo_id, storage)
     if resolved is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo clip not found.")
     demo_item, demo_object_path = resolved
@@ -234,7 +239,7 @@ async def create_job(
         source_type=SourceType.DEMO,
         demo_id=demo_item.demo_id,
         source_gcs_uri=source_gcs_uri,
-        declared_mime="video/mp4",
+        declared_mime=sample_mime_type(demo_object_path),
         declared_bytes=1,
         content_preset=payload.content_preset,
         smoothing_preset=payload.smoothing_preset,
@@ -345,6 +350,81 @@ async def list_jobs(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     return JobListResponse(items=[_to_job_summary(r) for r in rows], next_cursor=next_cursor)
+
+
+def _extract_cover_from_midpoints_zip(zip_bytes: bytes) -> bytes | None:
+    """Select the first non-black JPEG from midpoints.zip (fallback to brightest)."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            jpg_names = sorted(
+                name
+                for name in zf.namelist()
+                if name.lower().endswith(".jpg") and not name.startswith("__MACOSX/")
+            )
+            best_bytes: bytes | None = None
+            best_luma = -1.0
+            for name in jpg_names:
+                raw = zf.read(name)
+                if not raw:
+                    continue
+                try:
+                    with Image.open(io.BytesIO(raw)) as img:
+                        luma = float(ImageStat.Stat(img.convert("L")).mean[0])
+                except Exception:
+                    if best_bytes is None:
+                        best_bytes = raw
+                    continue
+                if luma >= 24.0:
+                    return raw
+                if luma > best_luma:
+                    best_luma = luma
+                    best_bytes = raw
+            return best_bytes
+    except zipfile.BadZipFile:
+        return None
+
+
+def _load_or_extract_thumbnail(storage: MediaStorageService, job_id: str) -> bytes | None:
+    thumb_path = f"artifacts/{job_id}/thumbnail.jpg"
+    existing = storage.read_bytes(thumb_path)
+    if existing:
+        return existing
+
+    midpoints_raw = storage.read_bytes(f"artifacts/{job_id}/midpoints.zip")
+    if not midpoints_raw:
+        return None
+
+    extracted = _extract_cover_from_midpoints_zip(midpoints_raw)
+    if extracted:
+        with contextlib.suppress(Exception):
+            storage.write_bytes(thumb_path, extracted, content_type="image/jpeg")
+    return extracted
+
+
+@router.get("/jobs/{job_id}/thumbnail")
+async def get_job_thumbnail(
+    job_id: str,
+    principal: AuthDep,
+    repo: RepoDep,
+    storage: StorageDep,
+) -> Response:
+    """Serve a tenant-scoped JPEG cover thumbnail (with lazy midpoints.zip backfill)."""
+    try:
+        job = await repo.require_job(job_id, principal.tenant_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.") from exc
+
+    jpg_bytes = await asyncio.to_thread(_load_or_extract_thumbnail, storage, job.id)
+    if not jpg_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job thumbnail not available.",
+        )
+    return Response(
+        content=jpg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.get("/jobs/{job_id}", response_model=JobDetail)

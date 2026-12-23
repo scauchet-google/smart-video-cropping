@@ -7,9 +7,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Request, status
+from fastapi import APIRouter, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.v1 import demos, edl, events, health, jobs, local_storage
@@ -170,7 +171,51 @@ def create_app(
         v1_router.include_router(local_storage.router)
     application.include_router(v1_router)
 
+    _mount_spa_frontend(application, cfg.static_dist_dir)
+
     return application
+
+
+def _mount_spa_frontend(application: FastAPI, static_dist_dir: str) -> None:
+    """Serve the built Vite SPA for single-origin Cloud Run IAP deployments."""
+    raw_dir = static_dist_dir.strip()
+    if not raw_dir:
+        return
+    dist_dir = Path(raw_dir).expanduser().resolve()
+    index_file = dist_dir / "index.html"
+    if not dist_dir.is_dir() or not index_file.is_file():
+        return
+
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        application.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="spa-assets",
+        )
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    async def _serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/") or full_path in ("healthz", "readyz"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not Found",
+            )
+        if "\x00" in full_path or full_path.startswith("/") or ".." in Path(full_path).parts:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not Found",
+            )
+        if full_path:
+            candidate = (dist_dir / full_path).resolve()
+            if not candidate.is_relative_to(dist_dir):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Not Found",
+                )
+            if candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
 
 
 _DEFAULT_APP: FastAPI | None = None

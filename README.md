@@ -38,17 +38,23 @@ smart-cropping/
 │   ├── worker/                            # Media/AI stages (0, 2, 3, 4), Map-Reduce, and DB reporter
 │   ├── workflows/                         # Cloud Workflows YAML definitions
 │   └── tests/                             # Unit, API contract, security, E2E, and FFmpeg golden suites
-└── frontend/
-    ├── README.md                          # Frontend setup, scripts, routes, and architecture
-    ├── package.json                       # React 19, Vite 7, Tailwind 4, Biome, and Vitest config
-    ├── vite.config.ts                     # Dev proxy and allowedHosts configuration
-    └── src/                               # Pages, Studio canvases, Zustand store, and Vitest tests
+├── frontend/
+│   ├── README.md                          # Frontend setup, scripts, routes, and architecture
+│   ├── package.json                       # React 19, Vite 7, Tailwind 4, Biome, and Vitest config
+│   ├── vite.config.ts                     # Dev proxy and allowedHosts configuration
+│   └── src/                               # Pages, Studio canvases, Zustand store, and Vitest tests
+└── infra/
+    ├── Dockerfile.studio                  # Unified 3-stage non-root Studio + API + Worker image
+    ├── cloudbuild.yaml                    # Cloud Build pipeline for Artifact Registry
+    ├── deploy.sh                          # Idempotent one-command GCP deployment script
+    └── terraform/                         # HCL2 Terraform module for GCP provisioning
 ```
 
 ## Documentation
 
 - [Backend Documentation](./backend/README.md)
 - [Frontend Documentation](./frontend/README.md)
+- [Terraform Infrastructure Guide](./infra/terraform/README.md)
 - [User Stories Specification](./docs/specs/01_user_stories.md)
 - [Global Technical Design Document](./docs/specs/02_global_tdd.md)
 - [Backend Specification](./docs/specs/03_backend_spec.md)
@@ -125,6 +131,21 @@ cd backend && uv run ruff check app worker tests && uv run mypy app worker && uv
 ```bash
 cd frontend && npm run lint && npm run typecheck && npm test
 ```
+
+## Deploy to Google Cloud
+
+Deploy the unified Studio SPA, FastAPI Control Plane, four Cloud Run Jobs, two Cloud Workflows, and Cloud SQL PostgreSQL 16 behind Direct Cloud Run IAP.
+
+1. Run the idempotent deployment script from the repository root:
+
+   ```bash
+   GCP_PROJECT="your-gcp-project" \
+   GCP_REGION="europe-west1" \
+   IAP_MEMBERS="user:alice@example.com,group:editors@example.com" \
+   ./infra/deploy.sh
+   ```
+
+2. Or provision the same architecture with Terraform by following [infra/terraform/README.md](./infra/terraform/README.md).
 
 ## License
 

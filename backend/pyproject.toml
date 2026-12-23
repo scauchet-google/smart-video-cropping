@@ -7,8 +7,9 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "aiosqlite>=0.21.0",
     "asyncpg>=0.30.0",
+    "cryptography>=44.0.0",
     "fastapi>=0.129.0",
-    "google-auth>=2.38.0",
+    "google-auth[pyjwt]>=2.38.0",
     "google-cloud-run>=0.10.0",
     "google-cloud-storage>=3.9.0",
     "google-cloud-workflows>=1.16.0",

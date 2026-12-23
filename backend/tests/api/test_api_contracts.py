@@ -763,3 +763,159 @@ async def test_demo_pagination_retry_cancel_and_delete(harness: _AppHarness) -> 
     assert del_ok.status_code == 204
     after_del = await harness.client.get(f"/api/v1/jobs/{job_del_id}", headers=headers)
     assert after_del.status_code == 404
+
+
+@pytest.mark.api
+async def test_spa_static_serving_traversal_guard_and_api_404(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "static_dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><html><body>Studio SPA</body></html>")
+    (dist_dir / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    (assets_dir / "app.js").write_text("console.log('smart-crop-studio');")
+    (tmp_path / "secret.txt").write_text("TOP_SECRET_OUTSIDE_DIST")
+
+    db_file = tmp_path / "spa_test.db"
+    settings = Settings(
+        environment="local",
+        auth_mode="dev_bypass",
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        static_dist_dir=str(dist_dir),
+    )
+    engine = create_engine_for_url(settings.database_url)
+    await init_db(engine)
+    app = create_app(
+        settings,
+        storage=InMemoryStorageService(),
+        orchestrator=InMemoryRecordingOrchestrator(),
+        session_factory=create_session_factory(engine),
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as client:
+            root_res = await client.get("/")
+            assert root_res.status_code == 200
+            assert "Studio SPA" in root_res.text
+
+            route_res = await client.get("/job/123")
+            assert route_res.status_code == 200
+            assert "Studio SPA" in route_res.text
+
+            asset_res = await client.get("/assets/app.js")
+            assert asset_res.status_code == 200
+            assert "smart-crop-studio" in asset_res.text
+
+            icon_res = await client.get("/favicon.svg")
+            assert icon_res.status_code == 200
+            assert "<svg" in icon_res.text
+
+            for traversal in ("/..%2Fsecret.txt", "/%2e%2e/secret.txt"):
+                trav_res = await client.get(traversal)
+                assert trav_res.status_code == 404
+                assert "TOP_SECRET" not in trav_res.text
+
+            api_404 = await client.get("/api/v1/unknown")
+            assert api_404.status_code == 404
+            assert api_404.json() == {"detail": "Not Found"}
+
+            api_root_404 = await client.get("/api")
+            assert api_root_404.status_code == 404
+            assert api_root_404.json() == {"detail": "Not Found"}
+
+            health_res = await client.get("/healthz")
+            assert health_res.status_code == 200
+            assert health_res.json() == {"status": "ok"}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.api
+async def test_dynamic_sample_prefix_discovery_and_traversal_safety(
+    harness: _AppHarness,
+) -> None:
+    headers = {"X-Dev-Tenant-Id": "tenant-samples"}
+    harness.storage.seed_object("sample/ForBiggerFun.mp4", b"mp4")
+    harness.storage.seed_object("sample/pixel8.mp4", b"mp4")
+    harness.storage.seed_object("sample/readme.txt", b"ignored")
+    harness.storage.seed_object("sample/nested/hidden.mp4", b"ignored")
+    harness.storage.seed_object("raw/other-tenant/secret.mp4", b"ignored")
+
+    demos_res = await harness.client.get("/api/v1/demos", headers=headers)
+    assert demos_res.status_code == 200
+    demos = demos_res.json()["demos"]
+    by_id = {d["demo_id"]: d for d in demos}
+
+    assert set(by_id) == {"for_bigger_fun", "pixel8"}
+    assert by_id["for_bigger_fun"]["title"] == "For Bigger Fun"
+    assert by_id["for_bigger_fun"]["duration_sec"] == 60.0
+    assert by_id["pixel8"]["title"] == "Pixel8"
+    assert by_id["pixel8"]["archetype"] == "Sample Clip"
+
+    launch_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Pixel 8 Test", "demo_id": "pixel8"},
+    )
+    assert launch_res.status_code == 202
+    assert harness.orchestrator.analysis_calls[-1]["source_gcs_uri"].endswith("/sample/pixel8.mp4")
+
+    for bad_id in ("../raw/other-tenant/secret", "hidden", "readme"):
+        bad_res = await harness.client.post(
+            "/api/v1/jobs",
+            headers=headers,
+            json={"source_type": "DEMO", "title": "Bad", "demo_id": bad_id},
+        )
+        assert bad_res.status_code == 404
+
+
+@pytest.mark.api
+async def test_job_thumbnail_direct_and_midpoints_zip_backfill(harness: _AppHarness) -> None:
+    import io
+    import zipfile
+
+    from PIL import Image
+
+    def _make_jpg(rgb: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 36), rgb).save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    headers = {"X-Dev-Tenant-Id": "tenant-thumbs"}
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Cover Test", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+
+    # Before Stage 0 finishes: thumbnail_url is null and endpoint returns 404
+    pre_list = await harness.client.get("/api/v1/jobs", headers=headers)
+    assert pre_list.json()["items"][0]["thumbnail_url"] is None
+    assert (
+        await harness.client.get(f"/api/v1/jobs/{job_id}/thumbnail", headers=headers)
+    ).status_code == 404
+
+    # Simulate Stage 0 complete with only midpoints.zip (existing job backfill).
+    await _simulate_analysis_complete(harness, job_id=job_id, tenant_id="tenant-thumbs")
+    black_jpg = _make_jpg((0, 0, 0))
+    bright_jpg = _make_jpg((200, 120, 60))
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("shot_0001.jpg", black_jpg)
+        zf.writestr("shot_0002.jpg", bright_jpg)
+    harness.storage.seed_object(f"artifacts/{job_id}/midpoints.zip", zbuf.getvalue())
+
+    post_list = await harness.client.get("/api/v1/jobs", headers=headers)
+    thumb_url = post_list.json()["items"][0]["thumbnail_url"]
+    assert thumb_url == f"/api/v1/jobs/{job_id}/thumbnail"
+
+    # First fetch extracts the non-black shot_0002.jpg and caches artifacts/{job_id}/thumbnail.jpg
+    thumb_res = await harness.client.get(thumb_url, headers=headers)
+    assert thumb_res.status_code == 200
+    assert thumb_res.headers["content-type"] == "image/jpeg"
+    assert thumb_res.headers["cache-control"] == "private, max-age=3600"
+    assert thumb_res.content == bright_jpg
+    assert harness.storage.read_bytes(f"artifacts/{job_id}/thumbnail.jpg") == bright_jpg

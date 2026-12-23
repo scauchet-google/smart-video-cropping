@@ -170,6 +170,108 @@ async def test_iap_auth_rejects_missing_alg_none_wrong_alg_expired_and_accepts_v
 
 
 @pytest.mark.api
+async def test_iap_real_es256_jwk_verification_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the real google-auth + PyJWT + cryptography ES256 JWK code path."""
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    pub_numbers = private_key.public_key().public_numbers()
+
+    def _coord(val: int) -> str:
+        return base64.urlsafe_b64encode(val.to_bytes(32, "big")).decode("ascii").rstrip("=")
+
+    jwk_set = {
+        "keys": [
+            {
+                "kty": "EC",
+                "crv": "P-256",
+                "alg": "ES256",
+                "use": "sig",
+                "kid": "test-iap-kid",
+                "x": _coord(pub_numbers.x),
+                "y": _coord(pub_numbers.y),
+            }
+        ]
+    }
+    monkeypatch.setattr("google.oauth2.id_token._fetch_certs", lambda *_a, **_kw: jwk_set)
+
+    expected_aud = "/projects/123456789/locations/europe-west1/services/smart-crop-studio"
+    settings = Settings(
+        environment="prod",
+        auth_mode="iap",
+        iap_audience=expected_aud,
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'iap_real.db'}",
+    )
+    app, engine, _, _, _ = await _make_test_app(tmp_path, settings=settings)
+
+    now = int(time.time())
+    valid_token = jwt.encode(
+        {
+            "iss": "https://cloud.google.com/iap",
+            "aud": expected_aud,
+            "sub": "accounts.google.com:987654321",
+            "email": "editor@corp.example",
+            "hd": "corp.example",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "test-iap-kid"},
+    )
+    wrong_aud_token = jwt.encode(
+        {
+            "iss": "https://cloud.google.com/iap",
+            "aud": "/projects/123456789/locations/europe-west1/services/other-service",
+            "sub": "accounts.google.com:987654321",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        private_key,
+        algorithm="ES256",
+        headers={"kid": "test-iap-kid"},
+    )
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    bad_sig_token = jwt.encode(
+        {
+            "iss": "https://cloud.google.com/iap",
+            "aud": expected_aud,
+            "sub": "accounts.google.com:987654321",
+            "iat": now - 10,
+            "exp": now + 600,
+        },
+        other_key,
+        algorithm="ES256",
+        headers={"kid": "test-iap-kid"},
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            ok = await client.get(
+                "/api/v1/demos", headers={"X-Goog-IAP-JWT-Assertion": valid_token}
+            )
+            assert ok.status_code == 200
+
+            bad_aud = await client.get(
+                "/api/v1/demos", headers={"X-Goog-IAP-JWT-Assertion": wrong_aud_token}
+            )
+            assert bad_aud.status_code == 401
+
+            bad_sig = await client.get(
+                "/api/v1/demos", headers={"X-Goog-IAP-JWT-Assertion": bad_sig_token}
+            )
+            assert bad_sig.status_code == 401
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.api
 async def test_oidc_auth_enforces_rs256_exp_and_issuer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -333,6 +435,7 @@ async def test_cross_tenant_isolation_returns_404_on_every_job_route(tmp_path: P
             # Every single job-scoped endpoint MUST return 404 (NEVER 403) to Tenant B
             probes = [
                 client.get(f"/api/v1/jobs/{job_id}", headers=headers_b),
+                client.get(f"/api/v1/jobs/{job_id}/thumbnail", headers=headers_b),
                 client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=headers_b, json={}),
                 client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers_b),
                 client.put(
