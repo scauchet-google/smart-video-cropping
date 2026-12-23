@@ -9,6 +9,7 @@ import pytest
 
 from app.core.config import Settings
 from app.models.contracts import (
+    CostMetrics,
     FramingMode,
     FramingPlan,
     MediaManifest,
@@ -160,12 +161,22 @@ def _install_fake_stages(
     s3 = types.ModuleType("worker.stages.stage3_camera")
     s4 = types.ModuleType("worker.stages.stage4_compositor")
 
-    def run_stage0(input_path: Path, output_dir: Path | None = None) -> MediaManifest:
-        call_log.append("stage0")
-        return MediaManifest(job_id="tmp", media=sample_media_profile, shots=shots)
-
-    def run_gemini_video_director(
+    def run_stage0(
         input_path: Path,
+        output_dir: Path | None = None,
+        *,
+        job_id: str = "tmp",
+        settings: Settings | None = None,
+    ) -> MediaManifest:
+        del input_path, output_dir, settings
+        call_log.append("stage0")
+        return MediaManifest(job_id=job_id, media=sample_media_profile, shots=shots)
+
+    class ChapterProgressEvent:
+        pass
+
+    def run_gemini_video_director_with_metrics(
+        input_path: Path | None,
         manifest: MediaManifest,
         settings: Settings,
         *,
@@ -176,7 +187,23 @@ def _install_fake_stages(
         fps: float | None = None,
         skip_ai: bool = False,
         genai_client: object | None = None,
-    ) -> tuple[TrackRegistry, FramingPlan]:
+        midpoints_zip_path: Path | None = None,
+        checkpoint_dir: Path | None = None,
+        on_chapter_done: object | None = None,
+        on_checkpoint_written: object | None = None,
+    ) -> tuple[TrackRegistry, FramingPlan, CostMetrics]:
+        del (
+            input_path,
+            source_gcs_uri,
+            preset,
+            smoothing,
+            target_aspect,
+            genai_client,
+            midpoints_zip_path,
+            checkpoint_dir,
+            on_chapter_done,
+            on_checkpoint_written,
+        )
         call_log.append(f"stage2_video:skip_ai={skip_ai}:fps={fps}")
         reg = TrackRegistry(
             job_id=manifest.job_id,
@@ -187,6 +214,7 @@ def _install_fake_stages(
         )
         plan = FramingPlan(
             job_id=manifest.job_id,
+            source_model=settings.gemini_model,
             segments=[
                 ShotDecision(
                     segment_id=f"seg_{i + 1:04d}",
@@ -200,6 +228,33 @@ def _install_fake_stages(
                 )
                 for i, sh in enumerate(manifest.shots)
             ],
+        )
+        return reg, plan, CostMetrics(model=settings.gemini_model)
+
+    def run_gemini_video_director(
+        input_path: Path | None,
+        manifest: MediaManifest,
+        settings: Settings,
+        *,
+        source_gcs_uri: str | None = None,
+        preset: object = None,
+        smoothing: object = None,
+        target_aspect: object = None,
+        fps: float | None = None,
+        skip_ai: bool = False,
+        genai_client: object | None = None,
+    ) -> tuple[TrackRegistry, FramingPlan]:
+        reg, plan, _ = run_gemini_video_director_with_metrics(
+            input_path,
+            manifest,
+            settings,
+            source_gcs_uri=source_gcs_uri,
+            preset=preset,
+            smoothing=smoothing,
+            target_aspect=target_aspect,
+            fps=fps,
+            skip_ai=skip_ai,
+            genai_client=genai_client,
         )
         return reg, plan
 
@@ -251,7 +306,11 @@ def _install_fake_stages(
         return output_path
 
     s0.run_stage0 = run_stage0  # type: ignore[attr-defined]
+    s2v.ChapterProgressEvent = ChapterProgressEvent  # type: ignore[attr-defined]
     s2v.run_gemini_video_director = run_gemini_video_director  # type: ignore[attr-defined]
+    s2v.run_gemini_video_director_with_metrics = (  # type: ignore[attr-defined]
+        run_gemini_video_director_with_metrics
+    )
     s3.solve_framing_plan = solve_framing_plan  # type: ignore[attr-defined]
     s4.render_video = render_video  # type: ignore[attr-defined]
     s4.concat_and_mux_audio = concat_and_mux_audio  # type: ignore[attr-defined]

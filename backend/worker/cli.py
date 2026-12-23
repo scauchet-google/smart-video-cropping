@@ -36,6 +36,7 @@ logger = logging.getLogger("smartcrop.worker.cli")
 
 _SIGNED_QUERY_RE = re.compile(r"(X-Goog-(?:Signature|Credential)=)[^&\s]+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_CHAPTER_CKPT_RE = re.compile(r"^ch_\d{4}\.json$")
 
 
 class _SecretRedactingFilter(logging.Filter):
@@ -159,6 +160,67 @@ def _download_json_if_gcs(
     return Path(raw).resolve()
 
 
+def _download_binary_if_gcs(
+    spec: str | Path,
+    scratch_dir: Path,
+    filename: str,
+    settings: Settings,
+    *,
+    local_root: Path | None = None,
+    storage_client: storage.Client | None = None,
+) -> Path | None:
+    """Download a binary artifact from GCS (or resolve under local_root); return None if absent."""
+    raw = str(spec)
+    if raw.startswith("gs://"):
+        bucket_name, blob_name = _parse_gcs_uri(raw)
+        if local_root is not None:
+            resolved = _resolve_local_root_path(local_root, blob_name)
+            return resolved if resolved.is_file() else None
+        dest = safe_resolve_path(scratch_dir, filename)
+        try:
+            client = storage_client or storage.Client(project=settings.gcp_project)
+            blob = client.bucket(bucket_name).blob(blob_name)
+            if not blob.exists():
+                return None
+            blob.download_to_filename(str(dest))
+            return dest
+        except Exception:
+            logger.warning("Failed to download optional binary artifact %s", raw, exc_info=True)
+            return None
+    local_path = Path(raw).resolve()
+    return local_path if local_path.is_file() else None
+
+
+def _sync_chapter_checkpoints_from_gcs(
+    job_id: str,
+    chapters_dir: Path,
+    settings: Settings,
+    *,
+    storage_client: storage.Client | None = None,
+) -> int:
+    """Fetch any existing per-chapter checkpoints artifacts/{job_id}/chapters/ch_*.json from GCS."""
+    prefix = f"artifacts/{job_id}/chapters/"
+    downloaded = 0
+    try:
+        client = storage_client or storage.Client(project=settings.gcp_project)
+        bucket = client.bucket(settings.artifacts_bucket)
+        for blob in client.list_blobs(bucket, prefix=prefix):
+            basename = Path(blob.name).name
+            if not _CHAPTER_CKPT_RE.match(basename):
+                continue
+            dest = safe_resolve_path(chapters_dir, basename)
+            blob.download_to_filename(str(dest))
+            downloaded += 1
+    except Exception:
+        logger.warning(
+            "Unable to sync existing chapter checkpoints from gs://%s/%s; starting fresh.",
+            settings.artifacts_bucket,
+            prefix,
+            exc_info=True,
+        )
+    return downloaded
+
+
 def _artifact_root(work_dir: Path, job_id: str, local_root: Path | None = None) -> Path:
     safe_job = sanitize_identifier(job_id, "job_id")
     base = local_root.resolve() if local_root is not None else work_dir
@@ -176,7 +238,7 @@ def _write_json_atomic(path: Path, text: str) -> None:
 
 def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage0_probe import run_stage0
-    from worker.stages.stage2_video_director import run_gemini_video_director
+    from worker.stages.stage2_video_director import run_gemini_video_director_with_metrics
     from worker.stages.stage3_camera import solve_framing_plan
     from worker.stages.stage4_compositor import concat_and_mux_audio, render_video
 
@@ -191,18 +253,24 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
 
     with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
         logger.info("Stage 0: probing and segmenting %s", input_path.name)
-        manifest = run_stage0(input_path, output_dir=work_dir)
+        manifest = run_stage0(input_path, output_dir=work_dir, job_id=job_id, settings=settings)
         manifest = manifest.model_copy(update={"job_id": job_id})
         _write_json_atomic(
             safe_resolve_path(work_dir, "media_manifest.json"),
             manifest.model_dump_json(indent=2),
         )
 
+        midpoints_candidate = safe_resolve_path(work_dir, "midpoints.zip")
+        midpoints_zip = midpoints_candidate if midpoints_candidate.is_file() else None
+        chapters_dir = safe_resolve_path(work_dir, "chapters")
+        chapters_dir.mkdir(parents=True, exist_ok=True)
+
         logger.info(
-            "Stage 2 (gemini-4-hydrogen): running native video director (skip_ai=%s)",
+            "Stage 2 (%s): running native video director (skip_ai=%s)",
+            settings.gemini_model,
             args.skip_ai,
         )
-        registry, plan = run_gemini_video_director(
+        registry, plan, cost_metrics = run_gemini_video_director_with_metrics(
             input_path,
             manifest,
             settings,
@@ -212,6 +280,8 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
             target_aspect=aspect,
             fps=args.video_fps,
             skip_ai=args.skip_ai,
+            midpoints_zip_path=midpoints_zip,
+            checkpoint_dir=chapters_dir,
         )
         _write_json_atomic(
             safe_resolve_path(work_dir, "track_registry.json"),
@@ -271,6 +341,7 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
         "tracks": len(registry.tracks),
         "segments": len(solved_plan.segments),
         "chunks": len(chunks),
+        "cost_metrics": cost_metrics.model_dump(),
     }
     print(json.dumps(summary))
     return 0
@@ -282,7 +353,8 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
     job_id = sanitize_identifier(args.job_id, "job_id")
     tenant_id = args.tenant_id
     local_root = Path(args.local_root).resolve() if args.local_root else None
-    manifest_uri = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}/media_manifest.json"
+    gcs_prefix = f"gs://{settings.artifacts_bucket}/artifacts/{job_id}"
+    manifest_uri = f"{gcs_prefix}/media_manifest.json"
 
     try:
         if args.sync_db:
@@ -292,8 +364,38 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
             artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
             input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
 
-            manifest = run_stage0(input_path, output_dir=artifacts_dir)
+            manifest = run_stage0(
+                input_path,
+                output_dir=artifacts_dir,
+                job_id=job_id,
+                settings=settings,
+            )
             manifest = manifest.model_copy(update={"job_id": job_id})
+
+            midpoints_path = safe_resolve_path(artifacts_dir, "midpoints.zip")
+            if midpoints_path.is_file():
+                midpoints_uri = f"{gcs_prefix}/midpoints.zip"
+                manifest = manifest.model_copy(update={"midpoints_archive_gcs_uri": midpoints_uri})
+                if args.upload_gcs and local_root is None:
+                    _upload_file_to_gcs(
+                        midpoints_path,
+                        midpoints_uri,
+                        settings,
+                        content_type="application/zip",
+                    )
+
+            proxy_path = safe_resolve_path(artifacts_dir, "analysis_proxy.mp4")
+            if proxy_path.is_file():
+                proxy_uri = f"{gcs_prefix}/analysis_proxy.mp4"
+                manifest = manifest.model_copy(update={"analysis_proxy_gcs_uri": proxy_uri})
+                if args.upload_gcs and local_root is None:
+                    _upload_file_to_gcs(
+                        proxy_path,
+                        proxy_uri,
+                        settings,
+                        content_type="video/mp4",
+                    )
+
             manifest_path = safe_resolve_path(artifacts_dir, "media_manifest.json")
             _write_json_atomic(manifest_path, manifest.model_dump_json(indent=2))
 
@@ -315,7 +417,10 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
-    from worker.stages.stage2_video_director import run_gemini_video_director
+    from worker.stages.stage2_video_director import (
+        ChapterProgressEvent,
+        run_gemini_video_director_with_metrics,
+    )
     from worker.stages.stage3_camera import solve_framing_plan
 
     job_id = sanitize_identifier(args.job_id, "job_id")
@@ -328,15 +433,21 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
 
     try:
         if args.sync_db:
-            db_reporter.report_stage2_started(settings, job_id, tenant_id)
+            db_reporter.report_stage2_started(
+                settings,
+                job_id,
+                tenant_id,
+                model_name=settings.gemini_model,
+            )
 
         with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
             artifacts_dir = _artifact_root(work_dir, job_id, local_root=local_root)
-            input_path = _stage_input_video(args.input, work_dir, settings, local_root=local_root)
+            use_gcs = args.from_gcs and local_root is None
 
+            # 1. Download media_manifest.json FIRST to check midpoints.zip & GCS proxy URIs.
             manifest_spec: str | Path = (
                 f"{gcs_prefix}/media_manifest.json"
-                if (args.from_gcs and local_root is None)
+                if use_gcs
                 else safe_resolve_path(artifacts_dir, "media_manifest.json")
             )
             manifest = MediaManifest.model_validate_json(
@@ -349,16 +460,81 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
                 ).read_text(encoding="utf-8")
             )
 
-            registry, plan = run_gemini_video_director(
+            # 2. Resolve midpoints.zip from GCS or local artifacts directory.
+            midpoints_zip: Path | None = None
+            local_midpoints = safe_resolve_path(artifacts_dir, "midpoints.zip")
+            if local_midpoints.is_file():
+                midpoints_zip = local_midpoints
+            elif manifest.midpoints_archive_gcs_uri:
+                midpoints_zip = _download_binary_if_gcs(
+                    manifest.midpoints_archive_gcs_uri,
+                    work_dir,
+                    "midpoints.zip",
+                    settings,
+                    local_root=local_root,
+                )
+
+            # 3. Prefer GCS analysis proxy; skip source download when GCS + midpoints.zip exist.
+            effective_gcs_uri = (
+                manifest.analysis_proxy_gcs_uri if local_root is None else None
+            ) or args.source_gcs_uri
+            input_path: Path | None = None
+            if effective_gcs_uri and midpoints_zip is not None and midpoints_zip.is_file():
+                logger.info(
+                    "Stage 2 skipping source video download: using GCS URI %s + %s",
+                    effective_gcs_uri,
+                    midpoints_zip.name,
+                )
+            else:
+                input_path = _stage_input_video(
+                    args.input, work_dir, settings, local_root=local_root
+                )
+
+            # 4. Sync existing per-chapter checkpoints for resumable long-video retries.
+            chapters_dir = safe_resolve_path(artifacts_dir, "chapters")
+            chapters_dir.mkdir(parents=True, exist_ok=True)
+            if use_gcs:
+                _sync_chapter_checkpoints_from_gcs(job_id, chapters_dir, settings)
+
+            def _on_checkpoint_written(_chapter_idx: int, ckpt_path: Path) -> None:
+                if args.upload_gcs and local_root is None:
+                    ckpt_uri = f"{gcs_prefix}/chapters/{ckpt_path.name}"
+                    _upload_file_to_gcs(
+                        ckpt_path,
+                        ckpt_uri,
+                        settings,
+                        content_type="application/json",
+                    )
+
+            def _on_chapter_done(event: ChapterProgressEvent) -> None:
+                if args.sync_db:
+                    db_reporter.report_stage2_chapter_progress(
+                        settings,
+                        job_id,
+                        tenant_id,
+                        completed_chapters=event.completed_chapters,
+                        total_chapters=event.total_chapters,
+                        completed_shots=event.completed_shots,
+                        total_shots=event.total_shots,
+                        resumed=event.resumed,
+                    )
+
+            registry, plan, cost_metrics = run_gemini_video_director_with_metrics(
                 input_path,
                 manifest,
                 settings,
-                source_gcs_uri=args.source_gcs_uri,
+                source_gcs_uri=effective_gcs_uri,
                 preset=preset,
                 smoothing=smoothing,
                 target_aspect=aspect,
                 fps=args.video_fps,
                 skip_ai=args.skip_ai,
+                midpoints_zip_path=midpoints_zip,
+                checkpoint_dir=chapters_dir,
+                on_chapter_done=_on_chapter_done if args.sync_db else None,
+                on_checkpoint_written=(
+                    _on_checkpoint_written if (args.upload_gcs and local_root is None) else None
+                ),
             )
             registry_path = safe_resolve_path(artifacts_dir, "track_registry.json")
             _write_json_atomic(registry_path, registry.model_dump_json(indent=2))
@@ -392,6 +568,7 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
                 registry_uri,
                 solved_plan,
                 edl_uri,
+                cost_metrics=cost_metrics.model_dump(),
             )
         return 0
     except Exception as exc:
@@ -808,7 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 3. Cloud Run Job: stage2
     p_s2 = subparsers.add_parser(
-        "stage2", help="Run Stage 2 Gemini 4 Hydrogen Video Director + Stage 3 preview solve"
+        "stage2", help="Run Stage 2 Gemini Helium Video Director + Stage 3 preview solve"
     )
     p_s2.add_argument("--job-id", required=True)
     p_s2.add_argument("--input", required=True)

@@ -1,6 +1,6 @@
 # Smart-Cropping Engine V3 — Phase 1 Analysis Workflow (Option B: Native Gemini Video Director)
-# Two-step Cloud Workflows pipeline: Stage 0 (ffprobe/PySceneDetect/cropdetect) -> Stage 2 (gemini-4-hydrogen + Stage 3 preview solve)
-# Syncs DB status & SSE JobEventRows via --sync-db and preserves the immutable Air Gap (track_registry.json + edl_v1.json) in Private GCS.
+# Two-step Cloud Workflows pipeline: Stage 0 (ffprobe/PySceneDetect/NumPy active-rect/midpoints.zip/conditional 480p proxy) -> Stage 2 (gemini-helium primary / gemini-4-hydrogen fallback + resumable chapter checkpoints + Stage 3 preview solve)
+# Syncs DB status, incremental chapter progress, & SSE JobEventRows via --sync-db and preserves the immutable Air Gap (track_registry.json + edl_v1.json) in Private GCS.
 
 main:
   params: [args]

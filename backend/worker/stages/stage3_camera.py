@@ -574,18 +574,89 @@ def solve_shot_camera(
     return out_points
 
 
+_SYNTHETIC_BLEND_MODES: frozenset[FramingMode] = frozenset(
+    {
+        FramingMode.TRACK_SUBJECT,
+        FramingMode.SPEAKER_CUT,
+        FramingMode.SPLIT_SCREEN_2UP,
+    }
+)
+
+
+def _blend_synthetic_boundary(
+    prev_decision: ShotDecision,
+    path_points: list[PreviewPathPoint],
+    active: NormalizedBox,
+    fps: float,
+    mode: FramingMode,
+) -> list[PreviewPathPoint]:
+    """Smoothly carry over ending camera state across a 0.5 s Hermite blend on synthetic splits."""
+    if not path_points or not prev_decision.preview_path:
+        return path_points
+
+    prev_pt = prev_decision.preview_path[-1]
+    blend_n = min(len(path_points), max(2, int(round(0.5 * fps))))
+    if blend_n <= 1:
+        return path_points
+
+    blended = list(path_points)
+    for k in range(blend_n):
+        u = k / float(blend_n - 1)
+        w = (3.0 * u * u) - (2.0 * u * u * u)  # Smoothstep Hermite: h(0)=0, h(1)=1, h'(0)=h'(1)=0
+        pt = blended[k]
+        if mode == FramingMode.SPLIT_SCREEN_2UP:
+            if (
+                prev_pt.top_roi is not None
+                and prev_pt.bottom_roi is not None
+                and pt.top_roi is not None
+                and pt.bottom_roi is not None
+            ):
+                top_cx = (1.0 - w) * prev_pt.top_roi.center_x + w * pt.top_roi.center_x
+                top_cy = (1.0 - w) * prev_pt.top_roi.center_y + w * pt.top_roi.center_y
+                top_w = (1.0 - w) * prev_pt.top_roi.width + w * pt.top_roi.width
+                top_h = (1.0 - w) * prev_pt.top_roi.height + w * pt.top_roi.height
+
+                bot_cx = (1.0 - w) * prev_pt.bottom_roi.center_x + w * pt.bottom_roi.center_x
+                bot_cy = (1.0 - w) * prev_pt.bottom_roi.center_y + w * pt.bottom_roi.center_y
+                bot_w = (1.0 - w) * prev_pt.bottom_roi.width + w * pt.bottom_roi.width
+                bot_h = (1.0 - w) * prev_pt.bottom_roi.height + w * pt.bottom_roi.height
+
+                blended[k] = pt.model_copy(
+                    update={
+                        "top_roi": _center_to_box(top_cx, top_cy, top_w, top_h, active),
+                        "bottom_roi": _center_to_box(bot_cx, bot_cy, bot_w, bot_h, active),
+                    }
+                )
+        else:
+            raw_cx = (1.0 - w) * prev_pt.cx + w * pt.cx
+            raw_cy = (1.0 - w) * prev_pt.cy + w * pt.cy
+            lo_x = active.x_min + 0.5 * pt.w_norm
+            hi_x = active.x_max - 0.5 * pt.w_norm
+            lo_y = active.y_min + 0.5 * pt.h_norm
+            hi_y = active.y_max - 0.5 * pt.h_norm
+            clamped_cx = float(np.clip(raw_cx, min(lo_x, hi_x), max(lo_x, hi_x)))
+            clamped_cy = float(np.clip(raw_cy, min(lo_y, hi_y), max(lo_y, hi_y)))
+            blended[k] = pt.model_copy(update={"cx": clamped_cx, "cy": clamped_cy})
+
+    return blended
+
+
 def solve_framing_plan(
     manifest: MediaManifest,
     registry: TrackRegistry,
     plan: FramingPlan,
 ) -> FramingPlan:
-    """Populate per-frame preview_path on every ShotDecision in strict shot isolation."""
+    """Populate per-frame preview_path on every ShotDecision with synthetic-split continuity."""
     shots_by_id = {shot.shot_id: shot for shot in manifest.shots}
     tracks_by_shot: dict[str, list[Track]] = {}
     for track in registry.tracks:
         tracks_by_shot.setdefault(track.shot_id, []).append(track)
 
     solved_segments: list[ShotDecision] = []
+    prev_decision: ShotDecision | None = None
+    prev_shot: ShotSegment | None = None
+    fps = manifest.media.target_fps
+
     for decision in plan.segments:
         shot = shots_by_id.get(decision.shot_id)
         if shot is None:
@@ -606,6 +677,26 @@ def solve_framing_plan(
             smoothing=decision.smoothing_preset,
             target_aspect=plan.target_aspect,
         )
-        solved_segments.append(decision.model_copy(update={"preview_path": path_points}))
+
+        if (
+            shot.is_synthetic_boundary
+            and prev_decision is not None
+            and prev_shot is not None
+            and decision.start_frame == prev_decision.end_frame
+            and prev_decision.framing_mode == decision.framing_mode
+            and decision.framing_mode in _SYNTHETIC_BLEND_MODES
+        ):
+            path_points = _blend_synthetic_boundary(
+                prev_decision,
+                path_points,
+                shot.active_rect,
+                fps,
+                decision.framing_mode,
+            )
+
+        solved_decision = decision.model_copy(update={"preview_path": path_points})
+        solved_segments.append(solved_decision)
+        prev_decision = solved_decision
+        prev_shot = shot
 
     return plan.model_copy(update={"segments": solved_segments})

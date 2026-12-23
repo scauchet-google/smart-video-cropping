@@ -13,16 +13,16 @@ Smart-Cropping Engine V3 reframes arbitrary 16:9 videos—interviews, multi-spea
 
 V3 preserves the core architectural strengths of the Oct 2024 Swiss Engineering Blueprint (Decoupled Analysis -> Air Gap Track Registry JSON -> Rendering; Cloud Workflows event-driven orchestration; Cloud Run Services vs. Jobs with Startup CPU Boost; visual grounding; cinematography clamping with look-ahead/nose-room; Map-Reduce parallel rendering) while replacing every component invalidated by the **September 14, 2026 deprecation and September 14, 2027 shutdown of Cloud Video Intelligence API** or V2 empirical failures.
 
-During Milestone 1 live head-to-head QA on `gs://fsa-smart-crop/sample/ForBiggerFun.mp4` (`60.06 s`, `47` fast cuts), **Option B (Native Vertex AI `gemini-4-hydrogen` Video Understanding + 4×3 midpoint shot-index reference grid)** outperformed Option A (local MediaPipe + Speech-to-Text V2 `chirp_3` + SoM director) on editorial quality (rescuing wide group shots via `FIT_WIDTH_BLUR_PAD` with zero sliced faces and `0` fallbacks across `47/47` shots), steady-state latency (`~155 s` vs `321 s`), and operational simplicity (zero local ML model weights or external STT pipeline). Option B is the sole canonical V3 engine.
+During Milestone 1 live head-to-head QA on `gs://fsa-smart-crop/sample/ForBiggerFun.mp4` (`60.06 s`, `47` fast cuts), **Option B (Native Vertex AI Video Understanding + 4×3 midpoint shot-index reference grid)** outperformed Option A (local MediaPipe + Speech-to-Text V2 `chirp_3` + SoM director) on editorial quality (rescuing wide group shots via `FIT_WIDTH_BLUR_PAD` with zero sliced faces and `0` fallbacks across `47/47` shots), steady-state latency (`~155 s` vs `321 s`), and operational simplicity (zero local ML model weights or external STT pipeline). Option B is the sole canonical V3 engine, upgraded to **`gemini-helium`** primary with **`gemini-4-hydrogen`** fallback (`gemini-2.*` and `gemini-3.*` forbidden).
 
 ### Evolution Matrix: Oct 2024 Blueprint -> V2 Reality -> V3 Target (Option B)
 
 | Architectural Pillar | Oct 2024 Blueprint | V2 Prototype Reality | V3 Canonical Target (Option B) |
 |---|---|---|---|
 | **Two-Phase Air Gap** | Decoupled Analysis and Rendering separated by a durable Track Registry JSON. | In-memory Python dicts (`jobs_db`, `metadata_db`) wiped on restart. | **Preserved & Hardened:** Two decoupled Cloud Workflows (`analysis-workflow`, `render-workflow`) separated by immutable GCS `track_registry.json` and versioned PostgreSQL `edl_versions` at `$0` idle HITL cost (`US-08`, `US-11`). |
-| **Ingest Normalization & Shot Cuts (Stage 0)** | Cloud Video Intelligence API `SHOT_CHANGE_DETECTION`. | Called 3 Video Intelligence features (`$18.00/hr` before Gemini), 600s sync poll, ignored rotation/SAR/HDR/VFR. | **Replaced (CPU Local):** `stage0-probe` runs `ffprobe` (`MediaProfile`), `PySceneDetect` frame-exact shot cuts, and per-shot `cropdetect` (`active_rect`) on Cloud Run Jobs. |
-| **Multimodal Perception & Editorial Director (Stage 2)** | Video Intelligence tracking + Gemini Set-of-Marks. | Unbounded per-shot FFmpeg re-encode to GCS + unannotated coordinate JSON dump; `None` overwrite broke scenery. | **Upgraded (Option B 1P Native):** Vertex AI **`gemini-4-hydrogen`** (GA Nov 2026) consumes direct `gs://` video+audio chapters (`VideoMetadata` integer-aligned offsets, adaptive `1.0–3.0 fps`) paired with a labeled **4×3 midpoint shot-index reference grid** (`MEDIA_RESOLUTION_HIGH`) and `response_json_schema` to emit both semantic `TrackRegistry` tracks (with eye/gaze/speaker slots) and `FramingPlan / EDL`. Retires `MediaPipe` and `chirp_3` STT from default V3. |
-| **Cinematography Solver (Stage 3)** | Clamping, look-ahead, nose-room, and cut-respecting trajectories. | Causal `OneEuroFilter` in pixel units (80.9% jitter passthrough), cross-cut smear, 1D X-only crop, `av_expr` crash at >=96 points. | **Replaced:** Per-shot non-causal normalized `[0.0, 1.0]` `CameraPathSolver` ("Respect the Cut" hard reset, tripod-lock deadzone, zero-phase `sosfiltfilt`, face/eye headroom, nose-room, motion lead, active-picture clamping) across 6 `FramingMode`s. |
+| **Ingest Normalization & Shot Cuts (Stage 0)** | Cloud Video Intelligence API `SHOT_CHANGE_DETECTION`. | Called 3 Video Intelligence features (`$18.00/hr` before Gemini), 600s sync poll, ignored rotation/SAR/HDR/VFR. | **Replaced (CPU Local):** `stage0-probe` runs `ffprobe` (`MediaProfile`), `PySceneDetect` frame-exact shot cuts with `<= 60 s` uncut subdivision (`is_synthetic_boundary`), single-handle NumPy active-rect detection + `midpoints.zip`, and conditional `480p` `< 1.8 GiB` `analysis_proxy.mp4` (`> 1.8 GiB` or `.mkv`). |
+| **Multimodal Perception & Editorial Director (Stage 2)** | Video Intelligence tracking + Gemini Set-of-Marks. | Unbounded per-shot FFmpeg re-encode to GCS + unannotated coordinate JSON dump; `None` overwrite broke scenery. | **Upgraded (Option B 1P Native):** Vertex AI **`gemini-helium`** (fallback `gemini-4-hydrogen`, `google-genai 3.12.0`) consumes direct `gs://` video chapters (`VideoMetadata` + `VideoMetadataContentLayer` + `MediaProcessing.STATIC`, `TRANSCRIPT` pre-pass `>= 300 s`, `director_concurrency=8`, per-chapter checkpoints) paired with 4×3 midpoint grids from `midpoints.zip` (zero Stage 2 video download) to emit `TrackRegistry`, `FramingPlan / EDL`, live chapter SSE progress, and real `CostMetrics`. |
+| **Cinematography Solver (Stage 3)** | Clamping, look-ahead, nose-room, and cut-respecting trajectories. | Causal `OneEuroFilter` in pixel units (80.9% jitter passthrough), cross-cut smear, 1D X-only crop, `av_expr` crash at >=96 points. | **Replaced:** Per-shot non-causal normalized `[0.0, 1.0]` `CameraPathSolver` ("Respect the Cut" hard reset on real cuts, `0.5 s` smoothstep Hermite continuity across `is_synthetic_boundary=True` splits, tripod-lock deadzone, zero-phase `sosfiltfilt`, face/eye headroom, nose-room, motion lead, active-picture clamping) across 6 `FramingMode`s. |
 | **Rendering Engine (Stage 4)** | Map-Reduce parallel rendering on Cloud Run Jobs. | In-process FastAPI `BackgroundTasks` invoking removed `-filter_script:v`. | **Preserved & Upgraded:** Single-pass FFmpeg decode -> `O(1)` RAM OpenCV/NumPy sub-pixel Lanczos compositor -> FFmpeg `libx264` (`1080x1920`, `yuv420p`, `bt709`, `+faststart`, `aresample=async=1:first_pts=0`) on Cloud Run Jobs (`--tasks=N` shot-aligned Map-Reduce for `>10 min`). |
 | **Control Plane, Storage & Telemetry** | Cloud Run API + managed storage. | Unauthenticated reverse proxy (loads full video into RAM), wildcard CORS, arbitrary `gs://`/`video_url` SSRF, local WS dict. | **Replaced:** Stateless FastAPI on Cloud Run behind IAP/OIDC, per-tenant rate limiting (`429`), strict CORS + security headers, private GCS IAM `signBlob` V4 signed PUT/GET URLs (zero proxy), Cloud SQL PostgreSQL (SQLite WAL locally), and Postgres-backed SSE (`Last-Event-ID`). |
 
@@ -32,7 +32,7 @@ During Milestone 1 live head-to-head QA on `gs://fsa-smart-crop/sample/ForBigger
 
 | ID | Decision | Alternatives Rejected | Rationale & Operational Constraints |
 |---|---|---|---|
-| **ADR-01** | **Replace Cloud Video Intelligence API (and retire Option A MediaPipe + `chirp_3`) with Option B: Stage 0 `ffprobe`/`PySceneDetect`/`cropdetect` + Vertex AI `gemini-4-hydrogen` native Video Understanding with 4×3 midpoint reference grids** | Keep Video Intelligence API; retain Option A local MediaPipe + Speech-to-Text V2 `chirp_3`; third-party GPU vision stacks. | Cloud Video Intelligence API entered deprecation Sep 14, 2026 and shuts down Sep 14, 2027. Live Milestone 1 head-to-head QA on `ForBiggerFun.mp4` (`47` fast cuts) proved Option B beats Option A on editorial quality (`FIT_WIDTH_BLUR_PAD` preserved wide groups without sliced faces; `0` fallbacks; `44` clean semantic tracks vs `441` noisy CV tracks), cuts steady-state E2E latency by ~2× (`~155 s` vs `321 s`), and eliminates local ML weight packaging and external STT costs/endpoints. |
+| **ADR-01** | **Replace Cloud Video Intelligence API (and retire Option A MediaPipe + `chirp_3`) with Option B: Stage 0 `ffprobe`/`PySceneDetect`/`midpoints.zip` + Vertex AI `gemini-helium` (fallback `gemini-4-hydrogen`) native Video Understanding** | Keep Video Intelligence API; retain Option A local MediaPipe + Speech-to-Text V2 `chirp_3`; use `gemini-2.*`/`gemini-3.*`; third-party GPU vision stacks. | Cloud Video Intelligence API entered deprecation Sep 14, 2026 and shuts down Sep 14, 2027. Live Milestone 1 head-to-head QA on `ForBiggerFun.mp4` (`47` fast cuts) proved Option B beats Option A on editorial quality (`FIT_WIDTH_BLUR_PAD` preserved wide groups without sliced faces; `0` fallbacks; `44` clean semantic tracks vs `441` noisy CV tracks), cuts steady-state E2E latency by ~2× (`~155 s` vs `321 s`), and eliminates local ML weight packaging and external STT costs/endpoints. Upgrading to `gemini-helium` primary + `gemini-4-hydrogen` fallback (forbidding all `gemini-2.*` and `gemini-3.*`) with `google-genai 3.12.0` `VideoMetadataContentLayer` and `MediaProcessing.STATIC` extends Option B cleanly to 1h–4h long-form archives. |
 | **ADR-02** | **Orchestrate via two decoupled Cloud Workflows (`analysis-workflow`, `render-workflow`) over the Air Gap** | Single workflow waiting on human callback; FastAPI `BackgroundTasks`; custom Pub/Sub worker fleet. | Human review spans minutes to multi-day archival pauses (`US-11`). Separate workflows avoid callback timeouts, incur `$0` idle compute during audit, allow unlimited HITL EDL edits and re-renders at `$0` AI cost (`US-08`), and provide built-in retry policies and execution audit trails. `analysis-workflow` simplifies to 2 steps (`stage0-probe` -> `stage2-video-director`). |
 | **ADR-03** | **Separate Stateless Cloud Run Service (Control Plane) from Cloud Run Jobs with Startup CPU Boost & `--tasks=N` Map-Reduce (Media Plane)** | In-process FastAPI media execution; self-managed GKE clusters or always-on GCE VMs. | Cloud Run Services enforce request timeouts and scale to zero. Cloud Run Jobs provide Startup CPU Boost, up to 168-hour timeout, isolated ephemeral scratch disk, zero idle billing, and native `--tasks=N` (`CLOUD_RUN_TASK_INDEX`) parallelism for shot-aligned Map-Reduce rendering (`US-09`). One shared multi-stage non-root `backend/Dockerfile` serves both Control Plane and Worker Jobs. |
 | **ADR-04** | **Render via single-pass FFmpeg decode -> OpenCV/NumPy pipe compositor -> FFmpeg encode** | FFmpeg `crop=x='...'` (`av_expr`); per-shot FFmpeg `sendcmd` + concat; Cloud Transcoder API. | `av_expr` crashes at >=96 keyframes; `sendcmd` cannot swap filter topologies across shots (`TRACK_SUBJECT` -> `SPLIT_SCREEN_2UP` -> `FIT_WIDTH_BLUR_PAD`). **Cloud Transcoder API** only supports static job-level `PreprocessingConfig.Crop` (fixed pixel margins across the entire video) and cannot perform dynamic reframing; it is reserved strictly for optional post-MVP HLS/DASH packaging. |
@@ -55,9 +55,9 @@ flowchart TB
     GCS[("Private GCS Bucket: fsa-smart-crop (raw/, artifacts/, outputs/)")]
     WF1["Cloud Workflows: analysis-workflow"]
     WF2["Cloud Workflows: render-workflow"]
-    Job0["Cloud Run Job: stage0-probe (ffprobe + PySceneDetect + cropdetect)"]
-    Job2["Cloud Run Job: stage2-video-director (4x3 Grid + Gemini + Stage 3 Solve)"]
-    Gemini["Vertex AI: gemini-4-hydrogen (fallback: gemini-3.8-flash)"]
+    Job0["Cloud Run Job: stage0-probe (ffprobe + PySceneDetect + midpoints.zip + proxy)"]
+    Job2["Cloud Run Job: stage2-video-director (midpoints.zip Grid + Gemini + Stage 3 Solve)"]
+    Gemini["Vertex AI: gemini-helium (fallback: gemini-4-hydrogen)"]
     JobMap["Cloud Run Job: stage3-4-render-map (--tasks=N)"]
     JobRed["Cloud Run Job: stage4-render-reduce (concat + audio mux)"]
     Obs["Cloud Logging / Cloud Trace / Cloud Monitoring"]
@@ -106,7 +106,7 @@ sequenceDiagram
     participant WF1 as Cloud Workflows (analysis-workflow)
     participant W0 as Cloud Run Job (stage0-probe)
     participant W2 as Cloud Run Job (stage2-video-director)
-    participant AI as Vertex AI (gemini-4-hydrogen)
+    participant AI as Vertex AI (gemini-helium)
 
     Editor->>API: POST /api/v1/jobs (source_type=UPLOAD, filename, mime, size, presets)
     API->>DB: Insert job (status=PENDING_UPLOAD, server-generated raw GCS path)
@@ -123,16 +123,18 @@ sequenceDiagram
     API-->>Editor: 202 {job_id, status: QUEUED_ANALYSIS}
 
     Editor->>API: GET /api/v1/jobs/{job_id}/events (SSE stream)
-    WF1->>W0: stage0 (ffprobe MediaProfile, PySceneDetect cuts, cropdetect active_rect)
-    W0->>GCS: Write artifacts/{job_id}/media_manifest.json
+    WF1->>W0: stage0 (ffprobe, PySceneDetect <=60s splits, NumPy active_rect + midpoints.zip, conditional 480p proxy)
+    W0->>GCS: Write media_manifest.json, midpoints.zip, and optional analysis_proxy.mp4
     W0->>DB: Transition ANALYZING, emit stage_progress
 
-    WF1->>W2: stage2 (4x3 midpoint reference grids + parallel Vertex AI video chapters)
-    W2->>AI: gemini-4-hydrogen (gs:// FileData + VideoMetadata fps 1-3 + 4x3 grid + response_json_schema)
-    AI-->>W2: VideoDirectorChapterOutput JSON (Structured Outputs, 120s timeout + 3.8-flash fallback)
+    WF1->>W2: stage2 (download manifest + midpoints.zip only; zero Stage 2 video download)
+    W2->>AI: Optional >=300s TRANSCRIPT pre-pass -> GlobalContextBrief; parallel gemini-helium chapters (content_layers, STATIC, 4x3 grid)
+    AI-->>W2: VideoDirectorChapterOutput JSON (120s timeout + gemini-4-hydrogen fallback)
+    W2->>GCS: Persist per-chapter checkpoints artifacts/{job_id}/chapters/ch_XXXX.json
+    W2->>DB: Emit live per-chapter stage_progress SSE events as chapters complete
     W2->>W2: Post-validate, materialize TrackRegistry tracks, run Stage 3 CameraPathSolver preview_path
     W2->>GCS: Write immutable track_registry.json + edl_v1.json
-    W2->>DB: Insert edl_versions(v=1), transition -> AWAITING_AUDIT
+    W2->>DB: Persist real CostMetrics + edl_versions(v=1), transition -> AWAITING_AUDIT
     API-->>Editor: SSE job_status {status: AWAITING_AUDIT, active_edl_version: 1}
 ```
 
@@ -185,7 +187,7 @@ sequenceDiagram
 
 ## 4. Pipeline Stage Specifications (Stages 0, 2, 3 & 4 — Option B)
 
-### 4.1 Stage 0 — Ingest Normalization, `cropdetect` & Shot Segmentation (`stage0-probe`)
+### 4.1 Stage 0 — Ingest Normalization, Shot Subdivision, Midpoints Archive & Proxy (`stage0-probe`)
 Runs on CPU Cloud Run Job (`4 vCPU`, `8 GiB RAM`, Startup CPU Boost) after downloading the source video **once** into `/tmp/smartcrop/{job_id}/source` (cleaned unconditionally in `finally:`).
 
 1. **`ffprobe` Inspection (`MediaProfile`):**
@@ -195,38 +197,47 @@ Runs on CPU Cloud Run Job (`4 vCPU`, `8 GiB RAM`, Startup CPU Boost) after downl
    - Flags `is_hdr = true` on `smpte2084` (PQ), `arib-std-b67` (HLG), or `bt2020` primaries for BT.709 SDR tonemapping.
    - Detects `has_audio` cleanly (silent inputs proceed through Stage 2 with `has_audio: false` and mux video-only in Stage 4) and flags non-AAC-LC streams for AAC-LC transcode.
    - Flags `narrow_source = true` if `source_ar <= target_ar` (auto-routes to `FIT_WIDTH_BLUR_PAD` rather than crashing crop) and caps `9:16` output to `720x1280` with `LOW_RESOLUTION_SOURCE` warning when active source height `< 720 px`.
-2. **Frame-Exact Shot Segmentation (`PySceneDetect`):**
+2. **Frame-Exact Shot Segmentation & `<= 60 s` Synthetic Subdivision (`PySceneDetect`):**
    - Combines `AdaptiveDetector(adaptive_threshold=3.0, min_scene_len=int(0.25*target_fps))` and `ThresholdDetector(threshold=12)` into contiguous, gap-free intervals `[start_frame, end_frame)`.
    - Merges `<0.25s` flash glitches while preserving legitimate `0.25s–1.0s` fast action cuts.
-3. **Per-Shot Active-Picture Detection (`cropdetect`):**
-   - Samples 3 interior frames (`20%`, `50%`, `80%`) per shot via `cropdetect=limit=24:round=2:reset=1`, takes their union rect, and strips symmetric/edge-anchored black bars `>= 4%` of frame width/height into canonical normalized `NormalizedBox` `active_rect` (`{x_min, y_min, x_max, y_max}` in `[0.0, 1.0]`).
+   - Subdivides any continuous uncut shot longer than `MAX_SHOT_DURATION_SEC` (`60.0 s`) into balanced `<= 60.0 s` sub-shots so single-camera talks, podcasts, and screen recordings stay cleanly within Vertex AI chapter token windows. Sets `is_synthetic_boundary = false` on real visual cuts and `is_synthetic_boundary = true` on synthetic subdivision boundaries.
+3. **Single-Handle NumPy Active-Picture Detection & `midpoints.zip` Archive:**
+   - Computes global pillarbox/letterbox bounds with `cropdetect` (`limit=24:round=2:reset=1`), then samples 3 interior frames (`20%`, `50%`, `80%`) per shot through a single OpenCV decode handle using NumPy luma thresholding (`>= 4%` border tightening, `>= 0.25` min-area guard) to populate per-shot `NormalizedBox` `active_rect` without spawning per-shot `ffmpeg` subprocesses.
+   - Simultaneously writes each shot's `320×180` midpoint JPEG into `artifacts/{job_id}/midpoints.zip` and records `MediaManifest.midpoints_archive_gcs_uri`. This eliminates multi-GB source video downloads in Stage 2.
+4. **Conditional `480p` Analysis Proxy (`analysis_proxy.mp4`):**
+   - When the source file exceeds `ANALYSIS_PROXY_THRESHOLD_BYTES` (`1,887,436,800` bytes / `~1.8 GiB`, respecting Vertex AI's `2 GiB` GCS `FileData` limit) or uses an `.mkv` container (unsupported by Vertex AI direct GCS `FileData`), Stage 0 transcodes a lightweight `480p` `< 1.8 GiB` `H.264/AAC` proxy to `artifacts/{job_id}/analysis_proxy.mp4` and records `MediaManifest.analysis_proxy_gcs_uri`. Stage 4 rendering always reads the full-resolution original source.
 
-### 4.2 Stage 2 — Native `gemini-4-hydrogen` Video Director & Reference Grid (`stage2-video-director`)
-Replaces separate local MediaPipe CV and `chirp_3` STT pipelines with a single multimodal Stage 2 Cloud Run Job (`2 vCPU`, `4 GiB RAM`, Startup CPU Boost) executing parallel Vertex AI video chapters (`director_concurrency = 4`):
+### 4.2 Stage 2 — Native `gemini-helium` Video Director, Content Layers & Checkpointing (`stage2-video-director`)
+Replaces separate local MediaPipe CV and `chirp_3` STT pipelines with a single multimodal Stage 2 Cloud Run Job (`2 vCPU`, `4 GiB RAM`, Startup CPU Boost) executing parallel Vertex AI video chapters (`director_concurrency = 8`):
 
-1. **Shot-Aligned Chapter Partitioning & Adaptive Sampling FPS:**
+1. **Zero-Download Stage 2 Bootstrapping:**
+   - Stage 2 downloads `media_manifest.json` first, fetches `artifacts/{job_id}/midpoints.zip` (kilobytes to a few megabytes), and resolves `effective_gcs_uri = manifest.analysis_proxy_gcs_uri or source_gcs_uri`.
+   - When both `effective_gcs_uri` and `midpoints.zip` exist, Stage 2 skips downloading the multi-GB source video completely (`input_path = None`), preventing Cloud Run container disk and RAM pressure on 1h–4h archives.
+2. **Shot-Aligned Chapter Partitioning, Defensive Sub-Windowing & Adaptive FPS:**
    - Partitions Stage 0 shots into contiguous chapters bounded by `<= 60.0 s` duration AND `<= 12` shots per chapter (`_MAX_CHAPTER_SEC = 60.0`, `_MAX_SHOTS_PER_CHAPTER = 12`).
+   - Defensively sub-windows any legacy `> 60.0 s` shot into virtual `<= 60.0 s` chapter sub-windows if Stage 2 consumes an older manifest without Stage 0 subdivision.
    - Aligns `VideoMetadata(start_offset, end_offset)` strictly to integer seconds (`floor(start)`, `ceil(end)`) to eliminate fractional-second clip drift.
    - Selects adaptive sampling `fps`: `1.0 fps` for standard interviews/presentations (`p25_dur >= 2.0 s`), `2.0 fps` for moderate cuts (`p25_dur < 2.0 s` or `SPORTS_ACTION`), and `3.0 fps` for rapid-cut commercials/fast sports (`p25_dur < 1.2 s` or `min_dur < 0.8 s`).
-2. **4×3 Labeled Midpoint Shot-Index Reference Grid:**
-   - For each chapter, decodes the exact midpoint frame of every `shot_id` from the staged video into a 16:9-preserving 4×3 tile canvas (`320×180` per tile, up to `1280×540` JPEG at quality 85), stamping each tile with `shot_id [clip_start-clip_end]`.
-   - Attaches the grid at `MEDIA_RESOLUTION_HIGH` alongside the direct `gs://` video chapter `FileData` + `VideoMetadata` (zero per-shot FFmpeg re-encode and zero temp GCS upload; local runs `<= 20 MiB` fall back to inline `Blob`). This eliminates cross-shot label drift on rapid cuts.
-3. **Vertex AI `gemini-4-hydrogen` API Invariants (Dec 2026 Verified):**
-   - Primary model: `gemini-4-hydrogen` (GA Nov 2026, `vertex_location = "global"`); fallback on timeout or persistent 429/5xx: `gemini-3.8-flash` (GA Sep 2026). `gemini-3.5-flash-lite` is never used for framing decisions.
-   - **Structured Outputs via `response_json_schema`:** Passes `response_json_schema=VideoDirectorChapterOutput.model_json_schema()` (avoiding `google-genai` 1.64 `response_schema` conversion errors), `max_output_tokens=16384`, and `http_options=types.HttpOptions(timeout=120_000)` on a per-chapter `genai.Client` instance (avoiding shared sync `httpx` pool contention across threads).
-   - **Mandatory `thinking_level`:** Uses `types.ThinkingLevel.MEDIUM`. Never passes `thinking_budget` or `MINIMAL` (both return HTTP 400).
-   - **Ignored sampling params:** Never relies on `temperature`, `top_p`, or `top_k` (ignored by `gemini-4-hydrogen`). Enforces repeatability via strict JSON schema, explicit prompt tie-break rules, and post-validation.
-   - **Implicit Prompt Caching:** Prefixes every chapter with the identical static `VIDEO_DIRECTOR_SYSTEM_PROMPT` so Vertex AI implicit caching activates automatically (verified at `41.1%` overall cache hit and `79%` retry cache hit in live `ForBiggerFun` QA).
-   - **Execution Tier:** `BillingTier.INTERACTIVE` (default for `<= 15 min`) uses synchronous parallel chapter calls (`ThreadPoolExecutor(max_workers=4)`). `BillingTier.ARCHIVE` uses Vertex AI Batch/Flex (`$0.75/$3.75` per 1M tokens).
-4. **Native Audio-Visual Speaker Tracking, Spatial Materialization & Guardrails:**
-   - `gemini-4-hydrogen` listens directly to each chapter's native audio track and emits timestamped keyframes with `primary_box`, optional `eye_x`/`eye_y`, `gaze_dir_x`, optional `secondary_box`, `active_speaker_slot` (`"primary" | "secondary"` -> `speaking_score` `0.95`/`0.05`), and `text_safe_zones`.
+3. **4×3 Labeled Midpoint Shot-Index Reference Grid:**
+   - Reads each shot's pre-extracted midpoint JPEG directly from `midpoints.zip` (falling back to local OpenCV decode only if `midpoints.zip` is absent) into a 16:9-preserving 4×3 tile canvas (`320×180` per tile, up to `1280×540` JPEG at quality 85), stamping each tile with `shot_id [clip_start-clip_end]`.
+   - Attaches the grid at `MEDIA_RESOLUTION_HIGH` alongside the direct `gs://` video chapter `FileData` + `VideoMetadata` (zero per-shot FFmpeg re-encode and zero temp GCS upload; local runs `<= 20 MiB` fall back to inline `Blob`).
+4. **Vertex AI `gemini-helium` & `google-genai 3.12.0` Invariants:**
+   - Primary model: **`gemini-helium`** (`vertex_location = "global"`); fallback on timeout or persistent 429/5xx: **`gemini-4-hydrogen`**. All `gemini-2.*` and `gemini-3.*` models are forbidden by `Settings`.
+   - **`VideoMetadataContentLayer` & `MediaProcessing.STATIC` (`enable_content_layers = true`):** Uses `google-genai>=3.4.0,<4.0.0` (locked at `3.12.0`). Passes `MediaProcessing.STATIC` on sliced static video calls. Sets `content_layers=[VideoMetadataContentLayer.FRAMES]` on `SCREEN_DEMO`, `SPORTS_ACTION`, or silent (`has_audio = false`) videos to eliminate unnecessary audio token cost, while retaining default `FRAMES` + `AUDIO` on `AUTO_DIRECTOR` and `SPEAKER_INTERVIEW` with audio.
+   - **Whole-Video `TRANSCRIPT` Pre-Pass (`>= 300 s`):** For videos `>= TRANSCRIPT_PREPASS_MIN_DURATION_SEC` (`300 s`) with audio, runs a lightweight single-call `content_layers=[VideoMetadataContentLayer.TRANSCRIPT]` pre-pass to build a compact `GlobalContextBrief` (speakers, topic summary, visual cues, primary speaker hint). Injects this brief into the static system prompt prefix shared by all chapters so Vertex AI implicit prompt caching caches both instructions and global context across the entire clip.
+   - **Structured Outputs via `response_json_schema`:** Passes `response_json_schema=VideoDirectorChapterOutput.model_json_schema()`, `max_output_tokens=16384`, and `http_options=types.HttpOptions(timeout=120_000)` on a per-chapter `genai.Client` instance (avoiding shared sync `httpx` pool contention across threads).
+   - **Mandatory `thinking_level`:** Uses `types.ThinkingLevel.MEDIUM`. Never passes `thinking_budget` or `MINIMAL` (both return HTTP 400). Never relies on `temperature`, `top_p`, or `top_k`.
+   - **Per-Chapter Checkpointing, Live SSE Progress & Real `CostMetrics`:** Executes chapters via `ThreadPoolExecutor(max_workers=director_concurrency)` (`8`) with `as_completed`. Writes each finished chapter atomically to `artifacts/{job_id}/chapters/ch_XXXX.json` (`ChapterCheckpoint`, synced to/from GCS on `--from-gcs`/`--upload-gcs`) so retries resume mid-video without re-billing completed chapters. Emits live `ChapterProgressEvent` updates via `on_chapter_done` -> `db_reporter.report_stage2_chapter_progress` into `job_events` SSE, and persists real token/cost telemetry (`CostMetrics`) via `run_gemini_video_director_with_metrics`.
+   - **Execution Tier:** `BillingTier.INTERACTIVE` (default for `<= 15 min`) uses synchronous parallel chapter calls (`director_concurrency = 8`). `BillingTier.ARCHIVE` uses Vertex AI Batch/Flex.
+5. **Native Audio-Visual Speaker Tracking, Spatial Materialization & Guardrails:**
+   - `gemini-helium` listens directly to each chapter's native audio track (when enabled) and emits timestamped keyframes with `primary_box`, optional `eye_x`/`eye_y`, `gaze_dir_x`, optional `secondary_box`, `active_speaker_slot` (`"primary" | "secondary"` -> `speaking_score` `0.95`/`0.05`), and `text_safe_zones`.
    - Converts Gemini native `[0..1000]` `[y_min, x_min, y_max, x_max]` boxes into canonical `[0.0, 1.0]` `NormalizedBox` (`{x_min, y_min, x_max, y_max}`), derives `head_bbox` from `(primary_box, eye_anchor)` for Stage 3 headroom rules, and normalizes clip-relative timestamps into `[shot.start_time, shot.end_time]`.
    - Post-validation rejects `MANUAL_CROP`, retries once if any tracked shot returns empty keyframes, requires `|cx_1 - cx_2| >= 0.20` and `IoU <= 0.35` for `SPLIT_SCREEN_2UP` (downgrading single-subject hallucinations cleanly to `TRACK_SUBJECT`), and **never** overwrites intentional `null` tracks (`STATIC_CENTER` / `FIT_WIDTH_BLUR_PAD`).
    - Deterministic fallback on exhausted retries sets `confidence = 0.0`, `needs_review = true`, `review_reasons = ["deterministic_fallback:..."]` (`FIT_WIDTH_BLUR_PAD` for narrow/screen-demo shots, else `STATIC_CENTER`).
    - Materializes immutable `artifacts/{job_id}/track_registry.json`, runs Stage 3 `solve_framing_plan` to attach `preview_path`, and writes `artifacts/{job_id}/edl_v1.json`.
 
 ### 4.3 Stage 3 — Per-Shot Non-Causal Virtual Camera Solver (`CameraPathSolver`)
-Operates strictly per shot (**Respect the Cut**—fresh state at `k=0`, exact 1-frame hard cuts across shot boundaries) in normalized `[0.0, 1.0]` display space on integer frame indices `k = 0..N_s-1`:
+Operates per shot in normalized `[0.0, 1.0]` display space on integer frame indices `k = 0..N_s-1`. **Respect the Cut** enforces an instantaneous 1-frame hard reset on real cuts (`is_synthetic_boundary == false`), while synthetic `60 s` sub-shot boundaries (`is_synthetic_boundary == true`) apply a **`0.5 s` smoothstep Hermite blend** across consecutive shots sharing a compatible framing mode (`TRACK_SUBJECT`, `SPEAKER_CUT`, or `SPLIT_SCREEN_2UP`) to eliminate visible camera jumps during long uncut takes:
 
 1. **Composition Rules:**
    - **Vertical Headroom:** Anchors `eye_anchor` at `33%` from crop top (`ty = y_eye + 0.17*h_c`), enforcing `>=8%` top-of-head clearance and chin clearance; falls back to upper-third (`y_min + 0.28*h`) for torso-only tracks and geometric center for objects.
@@ -392,7 +403,10 @@ All buckets enforce Uniform Bucket-Level Access (UBLA), Public Access Prevention
 |---|---|---|
 | `gs://{RAW_BUCKET}/raw/{tenant_id}/{job_id}/source.{ext}` | User-uploaded source media (V4 signed PUT). | Delete unverified `PENDING_UPLOAD` after 24h; default 30d retention (configurable). |
 | `gs://{RAW_BUCKET}/demos/{demo_id}.mp4` | Server-allowlisted sample clips (`US-02`). | Permanent / operator-managed. |
-| `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/media_manifest.json` | Stage 0 `MediaProfile` + canonical shot intervals. | 30 days. |
+| `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/media_manifest.json` | Stage 0 `MediaProfile` + canonical shot intervals (`is_synthetic_boundary`, archive/proxy URIs). | 30 days. |
+| `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/midpoints.zip` | Pre-extracted `320×180` shot midpoint JPEGs built in Stage 0 (eliminates Stage 2 source video download). | 30 days. |
+| `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/analysis_proxy.mp4` | Conditional `480p` `< 1.8 GiB` proxy for Stage 2 when source `> 1.8 GiB` or `.mkv`. | 7 days. |
+| `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/chapters/ch_XXXX.json` | Per-chapter Stage 2 `ChapterCheckpoint` artifacts for mid-job retry resumption. | 7 days. |
 | `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/thumbnails/{shot_id}.jpg` | Per-shot midpoint UI thumbnails (optional; signed on `GET /edl`). | 30 days. |
 | `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/track_registry.json` | **Immutable Air Gap artifact** (`TrackRegistry`). | 30 days. |
 | `gs://{ARTIFACTS_BUCKET}/artifacts/{job_id}/edl_v{version}.json` | Immutable versioned `FramingPlan / EDL`. | 30 days. |
@@ -445,9 +459,12 @@ All buckets enforce Uniform Bucket-Level Access (UBLA), Public Access Prevention
       "end_frame": 372,
       "start_time": 0.0,
       "end_time": 12.412,
+      "is_synthetic_boundary": false,
       "active_rect": {"x_min": 0.0, "y_min": 0.0, "x_max": 1.0, "y_max": 1.0}
     }
-  ]
+  ],
+  "midpoints_archive_gcs_uri": "gs://fsa-smart-crop/artifacts/uuid/midpoints.zip",
+  "analysis_proxy_gcs_uri": null
 }
 ```
 
@@ -505,7 +522,7 @@ All buckets enforce Uniform Bucket-Level Access (UBLA), Public Access Prevention
   "content_preset": "AUTO_DIRECTOR",
   "smoothing_preset": "CINEMATIC",
   "wide_fallback": "FIT_WIDTH_BLUR_PAD",
-  "source_model": "gemini-4-hydrogen",
+  "source_model": "gemini-helium",
   "segments": [
     {
       "segment_id": "seg_0001",
@@ -592,8 +609,8 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401` if missing/invalid
 
 ### 7.1 Observability & Checkpoint Recovery (`US-13`)
 - **Distributed Correlation:** Every structured JSON log and Cloud Trace span includes `trace_id`, `job_id`, `tenant_id`, `workflow_execution_id`, `stage`, and `task_index`.
-- **Stage Checkpointing:** `analysis-workflow` checks `artifacts/{job_id}/media_manifest.json` in GCS before launching `stage0-probe`. Retrying a `FAILED` job resumes cleanly from `stage2-video-director` without re-running Stage 0 probing or shot detection.
-- **Vertex AI Tail-Latency Resilience:** Each parallel `gemini-4-hydrogen` chapter uses an isolated `genai.Client` with `http_options=HttpOptions(timeout=120_000)` and `max_output_tokens=16384`. Transient `429`/`5xx`/`TimeoutError` retries with jitter and falls back cleanly to `gemini-3.8-flash` (live-verified during Milestone 1 QA: a `120 s` `HTTP 504` recovered automatically in `31.3 s` with a `79%` implicit cache hit).
+- **Stage & Chapter Checkpointing:** `analysis-workflow` checks `artifacts/{job_id}/media_manifest.json` in GCS before launching `stage0-probe`. Inside Stage 2, every finished chapter writes `artifacts/{job_id}/chapters/ch_XXXX.json` (`ChapterCheckpoint`). Retrying a `FAILED` job resumes cleanly from `stage2-video-director` and skips both Stage 0 and all already-checkpointed chapters.
+- **Vertex AI Tail-Latency Resilience:** Each parallel `gemini-helium` chapter uses an isolated `genai.Client` with `http_options=HttpOptions(timeout=120_000)` and `max_output_tokens=16384`. Transient `429`/`5xx`/`TimeoutError` retries with jitter and falls back cleanly to `gemini-4-hydrogen` (`gemini-2.*` and `gemini-3.*` remain forbidden).
 - **Map-Reduce Fault Isolation:** Failed Map tasks retry independently (`--max-retries=2`); tasks skip already-verified `chunk_{i:04d}.mp4` objects (matching `expected_frame_count`).
 - **Idempotency:** `render_runs` enforces `UNIQUE(job_id, idempotency_key)` so duplicate clicks or network retries return the existing `render_run_id`.
 - **Golden Operational Alerts:** Failure rate `>5%` over 15m, Cloud Run Job OOM (`exit_code=137`), Vertex AI 429/503/timeout spike, HITL override rate `>25%`, and stuck `ANALYZING`/`RENDERING` SLA breaches.
@@ -604,19 +621,19 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401` if missing/invalid
 
 **Live Milestone 1 Metered Anchor (`gs://fsa-smart-crop/sample/ForBiggerFun.mp4`, `europe-west1` / `global`):**
 - Source: `60.06 s` rapid-cut commercial with **`47` shots** (4 parallel chapters, ~12 shots/chapter, adaptive **`3.0 fps`** + 4×3 midpoint reference grid).
-- Metered Vertex AI `gemini-4-hydrogen` usage: **`39,637` prompt tokens** (`16,292` cached = **`41.1%` implicit cache hit**, `23,345` uncached) + **`13,131` output+thinking tokens** (`~279` output tokens/shot).
-- Metered Standard cost for that 1-minute rapid commercial: **`$0.158 / min`** uncached (`$0.137 / min` with implicit cache savings), with `0` fallbacks, `0` local MediaPipe CPU cost, and `$0.00` Speech-to-Text V2 cost. Steady-state E2E latency: `~155 s` (`2m 35s`).
+- Metered Milestone 1 Vertex AI baseline (`gemini-4-hydrogen`, now the V3 fallback tier beneath **`gemini-helium`**): **`39,637` prompt tokens** (`16,292` cached = **`41.1%` implicit cache hit**, `23,345` uncached) + **`13,131` output+thinking tokens** (`~279` output tokens/shot).
+- Metered Standard cost for that 1-minute rapid commercial: **`$0.158 / min`** uncached (`$0.137 / min` with implicit cache savings), with `0` fallbacks, `0` local MediaPipe CPU cost, and `$0.00` Speech-to-Text V2 cost. Steady-state E2E latency: `~155 s` (`2m 35s`). On `gemini-helium` with `content_layers=[FRAMES]` (silent/visual-only presets) and `MediaProcessing.STATIC`, per-chapter token overhead drops further while real metered `CostMetrics` persist to PostgreSQL on every run.
 
 **Verified Dec 2026 Unit Rates (`europe-west1` / `global`):**
 - **Cloud Run Jobs CPU (Startup CPU Boost):** `$0.000024 / vCPU-s` + `$0.0000025 / GiB-s` (`4 vCPU / 8 GiB` = `$0.000116 / task-s`).
   - Stage 0 Probe (`ffprobe` + `PySceneDetect` + `cropdetect`, ~850 s wall clock for 60 min): **`$0.10 / hr`** (Stage 1 MediaPipe CPU = **`$0.00`**; `chirp_3` STT = **`$0.00`**).
   - Stage 3–4 Map-Reduce Render (`N=12` × 5-min tasks, `~225 s` avg/task = `2,700 task-s` + `20 s` reduce): `2,720 × $0.000116` = **`$0.32 / hr`**.
-- **Vertex AI `gemini-4-hydrogen`:** Standard **`$1.50` in / `$7.50` out** per 1M tokens; Batch/Flex **`$0.75` in / `$3.75` out** per 1M tokens. Implicit caching (`>=4,096` tokens) discounts repeated static system-prompt reads across chapters (~75% cache discount applied to observed 41% cached fraction in cached range below).
+- **Vertex AI Director (`gemini-helium` primary / `gemini-4-hydrogen` fallback baseline):** Conservative baseline rates (`gemini-4-hydrogen` GA): Standard **`$1.50` in / `$7.50` out** per 1M tokens; Batch/Flex **`$0.75` in / `$3.75` out** per 1M tokens. Implicit caching (`>=4,096` tokens) discounts repeated static system-prompt and `GlobalContextBrief` reads across chapters (~75% cache discount applied to observed 41% cached fraction in cached range below).
 - **Cloud Workflows + GCS + Variable DB:** ~20 workflow steps (`<$0.001`), ~2.2 GB short-lived GCS (`$0.04`), variable DB overhead (`$0.01`) = **`$0.05 / hr`** *(plus fixed Cloud SQL Postgres baseline of ~$80/mo for `db-custom-2-4096`, ~$0.08/hr amortized at 1,000 hrs/mo)*.
 
 #### Fully Itemized Per-Hour Variable TCO Across Real-World Footage Densities (Option B)
 
-| Workload Profile (60 min 1080p) | `gemini-4-hydrogen` Token Budget | Stage 0 CPU | `gemini-4-hydrogen` *(Cached – Uncached)* | Map-Reduce Render | Workflows + GCS | **Total Variable / Hr** | **Delta vs. `$9.30/hr`** |
+| Workload Profile (60 min 1080p) | Vertex AI Token Budget | Stage 0 CPU | Vertex AI Director *(Cached – Uncached)* | Map-Reduce Render | Workflows + GCS | **Total Variable / Hr** | **Delta vs. `$9.30/hr`** |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **A1. Typical Mixed Broadcast — Interactive (Standard)** *(240 shots/hr, 60 chapters @ `1.0 fps`)* | `0.79M` in / `0.08M` out | `$0.10` | `$1.48` – `$1.79` | `$0.32` | `$0.05` | **`$1.95 – $2.26`** | **-76% to -79%** |
 | **A2. Typical Mixed Broadcast — Archive (Batch/Flex)** *(240 shots/hr @ `1.0 fps`)* | `0.79M` in / `0.08M` out | `$0.10` | `$0.74` – `$0.89` | `$0.32` | `$0.05` | **`$1.21 – $1.36`** | **-85% to -87%** |
@@ -640,7 +657,7 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401` if missing/invalid
 | `US-02` | `GET /demos`, `POST /jobs` | `ContentPreset`, `SmoothingPreset`, `wide_fallback`, `TargetAspect`, `BillingTier` | Contract test verifying persistence into Stage 2/3 |
 | `US-03` | `GET /jobs/{id}/events`, `GET /jobs/{id}`, `POST /cancel`, `POST /retry` | Postgres `job_events` + SSE (`Last-Event-ID`), Cloud Workflows cancel/checkpoint | SSE reconnect + chaos kill test |
 | `US-04` | `GET /jobs/{id}/edl` | Fresh 15-min V4 signed source/thumb URLs, `preview_path` from Stage 3 | `<=1 frame` sync + `<=2 px` parity test |
-| `US-05` | `analysis-workflow` (Stage 0 -> Stage 2) | `PySceneDetect` + `gemini-4-hydrogen` native video + 4×3 reference grid + `needs_review` | 20-clip 7-archetype benchmark (`>=80%` zero-override) |
+| `US-05` | `analysis-workflow` (Stage 0 -> Stage 2) | `PySceneDetect` (`<=60s` splits) + `gemini-helium` native video (`content_layers`, `TRANSCRIPT` pre-pass) + 4×3 `midpoints.zip` grid + `needs_review` | 20-clip 7-archetype benchmark (`>=80%` zero-override) |
 | `US-06` | `PUT /jobs/{id}/edl` (`If-Match`) | All 6 `FramingMode`s, `ManualCropKeyframe`, split/merge validation, solver preview | Unit + optimistic concurrency `409` test |
 | `US-07` | `POST /jobs/{id}/render`, `GET /jobs/{id}/download` | `render-workflow`, Stage 4 mastering (`+faststart`, BT.709), `Content-Disposition` | `ffprobe` mastering + download E2E |
 | `US-08` | `PUT /edl`, `POST /render` (from `COMPLETED`) | Air Gap (`track_registry.json`), `last_good_render_id` retention | Integration test asserting `0` `analysis-workflow` runs |
@@ -665,9 +682,9 @@ All `/api/v1/*` routes require IAP/OIDC authentication (`401` if missing/invalid
 
 ### 8.4 Assumptions & Open Questions
 **Assumptions:**
-- Single-region GCP deployment (`europe-west1` with `global` Vertex AI endpoint for `gemini-4-hydrogen`) minimizes cross-region egress fees.
+- Single-region GCP deployment (`europe-west1` with `global` Vertex AI endpoint for `gemini-helium` and `gemini-4-hydrogen`) minimizes cross-region egress fees.
 - Local development uses SQLite WAL (`sqlite+aiosqlite:///./smart_crop_local.db`) and local worker CLI execution with zero Cloud Workflows dependency.
-- `gemini-4-hydrogen` RPM/TPM quotas and Cloud Run Jobs vCPU quotas are provisioned in `fsa-smart-crop` before staging load tests.
+- `gemini-helium` / `gemini-4-hydrogen` RPM/TPM quotas and Cloud Run Jobs vCPU quotas are provisioned in `fsa-smart-crop` before staging load tests.
 
 **Open Questions for Sign-Off:**
 1. **Auth Provider for MVP:** Internal Cloud IAP only (`ES256`), or external multi-tenant Identity Platform OIDC JWTs (`RS256`) from Day 1? *(Recommended default: support both via `auth_mode="iap"|"oidc"`, disallowing `dev_bypass` outside `environment="local"`.)*

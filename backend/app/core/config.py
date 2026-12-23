@@ -39,9 +39,9 @@ class Settings(BaseSettings):
     local_skip_ai: bool = False
     local_base_url: str = "http://127.0.0.1:8000"
 
-    # Vertex AI (Dec 2026 1P Stack — Option B Native Video Understanding)
-    gemini_model: str = "gemini-4-hydrogen"
-    gemini_fallback_model: str = "gemini-3.8-flash"
+    # Vertex AI (1P Stack — Option B Native Video Understanding; min floor gemini-4-hydrogen)
+    gemini_model: str = "gemini-helium"
+    gemini_fallback_model: str = "gemini-4-hydrogen"
 
     # Security & Quotas
     auth_mode: Literal["iap", "oidc", "dev_bypass"] = "dev_bypass"
@@ -60,7 +60,11 @@ class Settings(BaseSettings):
     map_reduce_threshold_sec: int = 600
     map_chunk_target_sec: int = 300
     max_map_tasks: int = 24
-    director_concurrency: int = 4
+    director_concurrency: int = 8
+    max_shot_duration_sec: float = 60.0
+    analysis_proxy_threshold_bytes: int = 1_800 * 1024 * 1024
+    transcript_prepass_min_duration_sec: int = 300
+    enable_content_layers: bool = True
 
     @field_validator("allowed_origins")
     @classmethod
@@ -81,7 +85,7 @@ class Settings(BaseSettings):
             if self.auth_mode == "oidc" and not self.oidc_audience.strip():
                 raise ValueError("oidc_audience is required when auth_mode='oidc' outside local.")
 
-        forbidden_models = ("videointelligence", "gemini-2.5-flash")
+        forbidden_models = ("videointelligence", "gemini-2.", "gemini-3.")
         for candidate in (self.gemini_model, self.gemini_fallback_model):
             lower = candidate.lower()
             if any(bad in lower for bad in forbidden_models):

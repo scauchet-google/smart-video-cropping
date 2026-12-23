@@ -1,4 +1,4 @@
-"""Unit tests for Option B native gemini-4-hydrogen Video Understanding Director."""
+"""Unit tests for Option B native Gemini Video Understanding Director."""
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
     tmp_path: Path,
     test_settings: Settings,
 ) -> None:
-    """Verify integer offsets, clip-relative times, [0..1000] conversion, and Stage 3 solve."""
+    """Verify integer offsets, MediaProcessing.STATIC, [0..1000] conversion, and Stage 3 solve."""
     manifest = _make_manifest(12.0)
     chapter_out = VideoDirectorChapterOutput(
         chapter_index=0,
@@ -210,7 +210,10 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
         parsed=None,
         text=chapter_out.model_dump_json(),
         usage_metadata=SimpleNamespace(
-            prompt_token_count=3200, candidates_token_count=650, cached_content_token_count=0
+            prompt_token_count=3200,
+            candidates_token_count=650,
+            thoughts_token_count=200,
+            cached_content_token_count=0,
         ),
     )
     models_mock = _RecordingModels(response_obj=fake_resp)
@@ -229,7 +232,7 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
 
     assert len(models_mock.calls) == 1
     call = models_mock.calls[0]
-    assert call["model"] == "gemini-4-hydrogen"
+    assert call["model"] == "gemini-helium"
     cfg = call["config"]
     assert cfg.response_schema is None
     assert isinstance(cfg.response_json_schema, dict)
@@ -245,6 +248,8 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
     assert video_part.video_metadata.fps == 1.0
     assert video_part.video_metadata.start_offset == "0s"
     assert video_part.video_metadata.end_offset == "12s"
+    assert video_part.video_metadata.content_layers is None
+    assert video_part.media_processing == types.MediaProcessing.STATIC
     assert (
         video_part.media_resolution.level == types.PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM
     )
@@ -302,7 +307,6 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
         has_audio=True,
         audio_codec="aac",
     )
-    # Chapter starting at fractional 28.49s with rapid 0.75s cuts
     shots = [
         ShotSegment(
             shot_id="shot_0030", start_frame=684, end_frame=702, start_time=28.49, end_time=29.24
@@ -313,7 +317,6 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
     ]
     manifest = MediaManifest(job_id="job-rapid", media=profile, shots=shots)
 
-    # First response forgets keyframes on shot_0030; corrective retry supplies them
     first_bad = VideoDirectorChapterOutput(
         chapter_index=0,
         shots=[
@@ -337,7 +340,7 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
                 secondary_label="",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=1.5,  # clip-relative (28s + 1.5s = 29.5s)
+                        time_sec=1.5,
                         primary_box=VideoBox1000(y_min=150, x_min=350, y_max=850, x_max=650),
                     )
                 ],
@@ -359,7 +362,7 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
                 secondary_label="",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=0.8,  # clip-relative (28s + 0.8s = 28.8s)
+                        time_sec=0.8,
                         primary_box=VideoBox1000(y_min=200, x_min=400, y_max=800, x_max=620),
                     )
                 ],
@@ -385,11 +388,11 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
         genai_client=SimpleNamespace(models=models_mock),
     )
 
-    assert len(models_mock.calls) == 2  # Corrective retry fired!
+    assert len(models_mock.calls) == 2
     vpart = models_mock.calls[0]["contents"][0]
-    assert vpart.video_metadata.fps == 3.0  # Adaptive bump for <1.2s cuts!
-    assert vpart.video_metadata.start_offset == "28s"  # Integer floor(28.49)
-    assert vpart.video_metadata.end_offset == "30s"  # Integer ceil(29.99)
+    assert vpart.video_metadata.fps == 3.0
+    assert vpart.video_metadata.start_offset == "28s"
+    assert vpart.video_metadata.end_offset == "30s"
     assert len(reg.tracks) == 2
     assert reg.tracks[0].frames[0].time_sec == pytest.approx(28.8, abs=0.05)
     assert reg.tracks[1].frames[0].time_sec == pytest.approx(29.5, abs=0.05)
@@ -402,7 +405,7 @@ def test_video_director_inline_bytes_sports_fps_and_fallback(
     tmp_path: Path,
     test_settings: Settings,
 ) -> None:
-    """Verify inline <20MiB local path, SPORTS_ACTION fps=2.0 + HIGH res, and API error fallback."""
+    """Verify inline <20MiB local path, SPORTS_ACTION fps=2.0 + HIGH res + FRAMES layer."""
     manifest = _make_manifest(6.0)
     manifest = manifest.model_copy(update={"shots": manifest.shots[:2]})
     local_mp4 = tmp_path / "tiny.mp4"
@@ -422,6 +425,8 @@ def test_video_director_inline_bytes_sports_fps_and_fallback(
     part = failing_models.calls[0]["contents"][0]
     assert part.inline_data is not None and part.inline_data.mime_type == "video/mp4"
     assert part.video_metadata.fps == 2.0
+    assert part.video_metadata.content_layers == [types.VideoMetadataContentLayer.FRAMES]
+    assert part.media_processing == types.MediaProcessing.STATIC
     assert part.media_resolution.level == types.PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH
     assert len(plan.segments) == 2
     assert all(seg.needs_review for seg in plan.segments)
@@ -447,7 +452,7 @@ def test_video_director_forbids_deprecated_params_and_manual_crop(
     tmp_path: Path,
     test_settings: Settings,
 ) -> None:
-    """AST guard + runtime guard rejecting MANUAL_CROP and overlapping SPLIT_SCREEN_2UP."""
+    """AST guard + runtime guard rejecting forbidden kwargs, legacy models, and MANUAL_CROP."""
     src_file = (
         Path(__file__).resolve().parents[2] / "worker" / "stages" / "stage2_video_director.py"
     )
@@ -460,9 +465,10 @@ def test_video_director_forbids_deprecated_params_and_manual_crop(
             "top_k",
             "response_schema",
         ):
-            raise AssertionError(f"Forbidden Gemini 4 Hydrogen kwarg '{node.arg}'")
+            raise AssertionError(f"Forbidden Gemini 4+ kwarg '{node.arg}'")
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert "gemini-2.5-flash" not in node.value
+            assert "gemini-2." not in node.value
+            assert "gemini-3." not in node.value
             assert node.value != "MINIMAL"
 
     manifest = _make_manifest(6.0)
@@ -518,11 +524,11 @@ def test_video_director_forbids_deprecated_params_and_manual_crop(
 
 
 @pytest.mark.unit
-def test_video_director_timeout_retries_and_falls_back_to_flash(
+def test_video_director_timeout_retries_and_falls_back_to_hydrogen(
     tmp_path: Path,
     test_settings: Settings,
 ) -> None:
-    """TimeoutError retries once on primary, then falls back cleanly to gemini-3.8-flash."""
+    """TimeoutError retries once on gemini-helium, then falls back cleanly to gemini-4-hydrogen."""
     manifest = _make_manifest(3.0)
     manifest = manifest.model_copy(update={"shots": manifest.shots[:1]})
     ok_out = VideoDirectorChapterOutput(
@@ -562,10 +568,10 @@ def test_video_director_timeout_retries_and_falls_back_to_flash(
         genai_client=SimpleNamespace(models=models_mock),
     )
     assert models_mock.models_called == [
+        "gemini-helium",
+        "gemini-helium",
         "gemini-4-hydrogen",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
     ]
-    assert plan.source_model == "gemini-3.8-flash"
+    assert plan.source_model == "gemini-4-hydrogen"
     assert plan.segments[0].framing_mode == FramingMode.STATIC_CENTER
     assert not plan.segments[0].needs_review

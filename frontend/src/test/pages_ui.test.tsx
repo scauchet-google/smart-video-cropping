@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
+import type { JobDetail, JobEventPayload } from "@/api/schemas";
+import { AnalysisProgressPanel } from "@/components/studio/AnalysisProgressPanel";
 import { useStudioStore } from "@/store/useStudioStore";
 
 const NOW_ISO = "2026-12-22T21:00:00Z";
@@ -399,5 +403,126 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
       </MemoryRouter>,
     );
     expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+  });
+
+  it("renders Gemini Helium chapter and shot progress cleanly with zero legacy MediaPipe copy in src/", () => {
+    const baseJob: JobDetail = {
+      job_id: "job-ch-1",
+      title: "Long Broadcast",
+      status: "ANALYZING",
+      content_preset: "AUTO_DIRECTOR",
+      smoothing_preset: "CINEMATIC",
+      wide_fallback: "FIT_WIDTH_BLUR_PAD",
+      target_aspect: "9:16",
+      billing_tier: "INTERACTIVE",
+      progress_pct: 62,
+      checkpoint_stage: "STAGE2_DIRECTOR",
+      active_edl_version: 0,
+      latest_render_run: null,
+      last_good_render_run: null,
+      cost_metrics: {
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        output_tokens: 0,
+        compute_vcpu_sec: 0,
+        estimated_usd: 0,
+      },
+      error: null,
+      created_at: NOW_ISO,
+      updated_at: NOW_ISO,
+    };
+
+    const makeEvent = (payload: Record<string, unknown>): JobEventPayload => ({
+      seq: 2,
+      job_id: "job-ch-1",
+      event_type: "stage_progress",
+      status: "ANALYZING",
+      stage: "STAGE2_DIRECTOR",
+      progress_pct: 62,
+      message: "Analyzing chapters",
+      payload,
+      created_at: NOW_ISO,
+    });
+
+    const noop = async () => {};
+
+    // 1. Default copy when no events yet
+    const { rerender } = render(
+      <AnalysisProgressPanel
+        job={baseJob}
+        events={[]}
+        connectionState="open"
+        isCancelling={false}
+        isRetrying={false}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    );
+    expect(
+      screen.getByText("Running Gemini Helium video analysis and editorial direction."),
+    ).toBeInTheDocument();
+
+    // 2. Both chapter + shot counters present
+    rerender(
+      <AnalysisProgressPanel
+        job={baseJob}
+        events={[
+          makeEvent({
+            completed_chapters: 3,
+            total_chapters: 8,
+            completed_shots: 42,
+            total_shots: 120,
+          }),
+        ]}
+        connectionState="open"
+        isCancelling={false}
+        isRetrying={false}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    );
+    expect(screen.getByText("Chapter 3 / 8 · 42 / 120 shots processed")).toBeInTheDocument();
+
+    // 3. Chapters-only fallback
+    rerender(
+      <AnalysisProgressPanel
+        job={baseJob}
+        events={[makeEvent({ completed_chapters: 4, total_chapters: 8 })]}
+        connectionState="open"
+        isCancelling={false}
+        isRetrying={false}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    );
+    expect(screen.getByText("Chapter 4 / 8 processed")).toBeInTheDocument();
+
+    // 4. Shots-only fallback
+    rerender(
+      <AnalysisProgressPanel
+        job={baseJob}
+        events={[makeEvent({ completed_shots: 12, total_shots: 30 })]}
+        connectionState="open"
+        isCancelling={false}
+        isRetrying={false}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    );
+    expect(screen.getByText("12 / 30 shots processed")).toBeInTheDocument();
+
+    // 5. Static guard: zero legacy MediaPipe references remain anywhere in frontend/src/
+    const srcRoot = path.resolve(__dirname, "..");
+    const walk = (dir: string): string[] =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) return entry.name === "test" ? [] : walk(full);
+        return /\.(ts|tsx|css)$/.test(entry.name) ? [full] : [];
+      });
+
+    const staleMatches = walk(srcRoot).filter((filePath) =>
+      fs.readFileSync(filePath, "utf8").includes("MediaPipe"),
+    );
+    expect(staleMatches).toEqual([]);
   });
 });

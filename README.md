@@ -8,9 +8,9 @@ The platform separates AI analysis from final video rendering across a durable A
 
 ### Pipeline Stages
 
-1. **Stage 0 — Media Probe (`backend/worker/stages/stage0_probe.py`)**: Probes source streams with `ffprobe`, detects shot cuts with `PySceneDetect`, and measures active picture bounds with `cropdetect`.
-2. **Stage 2 — Video Director (`backend/worker/stages/stage2_video_director.py`)**: Sends video chapters and 4x3 midpoint reference grids to Vertex AI `gemini-4-hydrogen` (`response_json_schema`, fallback `gemini-3.8-flash`). The director emits semantic tracks and per-shot framing decisions across six modes (`TRACK_SUBJECT`, `SPEAKER_CUT`, `SPLIT_SCREEN_2UP`, `FIT_WIDTH_BLUR_PAD`, `STATIC_CENTER`, `MANUAL_CROP`).
-3. **Stage 3 — Camera Solver (`backend/worker/stages/stage3_camera.py`)**: Computes deterministic, shot-isolated trajectories in normalized `[0.0, 1.0]` space. The solver enforces cut resets, tripod-lock deadzones, face headroom, gaze nose-room, and active-picture clamping.
+1. **Stage 0 — Media Probe (`backend/worker/stages/stage0_probe.py`)**: Probes source streams with `ffprobe` and detects shot cuts with `PySceneDetect`. It splits uncut shots longer than `60 s` (`is_synthetic_boundary`) and builds `midpoints.zip` via single-handle NumPy active-rect sampling. For `.mkv` or `> 1.8 GiB` sources, it also creates a `480p` `analysis_proxy.mp4`.
+2. **Stage 2 — Video Director (`backend/worker/stages/stage2_video_director.py`)**: Sends video chapters and 4x3 grids from `midpoints.zip` to Vertex AI `gemini-helium` (fallback `gemini-4-hydrogen`) without downloading the source video. It uses `MediaProcessing.STATIC`, `content_layers` (`FRAMES` on silent or visual-only presets, `TRANSCRIPT` pre-pass `>= 300 s`), chapter checkpoints (`chapters/ch_XXXX.json`), live chapter SSE progress, and real `CostMetrics`.
+3. **Stage 3 — Camera Solver (`backend/worker/stages/stage3_camera.py`)**: Computes deterministic, shot-isolated trajectories in normalized `[0.0, 1.0]` space. It resets on real cuts, applies a `0.5 s` smoothstep Hermite blend across synthetic `60 s` boundaries, and clamps headroom and active bounds.
 4. **Stage 4 — FFmpeg Compositor (`backend/worker/stages/stage4_compositor.py`, `backend/worker/map_reduce.py`)**: Streams normalized frames through an OpenCV/NumPy compositor into `libx264` (`1080x1920`, `yuv420p`, BT.709, `+faststart`, synced AAC). Clips longer than 10 minutes use shot-aligned Map-Reduce rendering (`--tasks=N`).
 
 ### Runtime Components

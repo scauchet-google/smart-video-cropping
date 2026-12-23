@@ -1,8 +1,9 @@
-"""Option B: Native Vertex AI gemini-4-hydrogen Video Understanding Director.
+"""Option B: Native Vertex AI Gemini Video Understanding Director.
 
-Uses Vertex AI `gemini-4-hydrogen` direct video+audio chapter reasoning anchored by
-Stage 0 shot boundaries and a frame-exact chapter shot-index reference grid, emitting
-canonical `TrackRegistry` + `FramingPlan` contracts for Stage 3 and Stage 4.
+Uses Vertex AI `gemini-helium` (fallback `gemini-4-hydrogen`) direct video+audio chapter
+reasoning with `google-genai 3.x` `content_layers` slicing, `MediaProcessing.STATIC`,
+zero-download `midpoints.zip` anchor grids, optional `TRANSCRIPT` global context pre-pass,
+per-chapter resumable checkpointing, live progress callbacks, and real `CostMetrics`.
 """
 
 from __future__ import annotations
@@ -12,8 +13,13 @@ import logging
 import math
 import mimetypes
 import secrets
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import zipfile
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,10 +33,13 @@ from pydantic import Field
 
 from app.core.config import Settings
 from app.models.contracts import (
+    ChapterCheckpoint,
     ContentPreset,
+    CostMetrics,
     FaceLandmarks,
     FramingMode,
     FramingPlan,
+    GlobalContextBrief,
     MediaManifest,
     NormalizedBox,
     NormalizedPoint,
@@ -61,11 +70,30 @@ _ANCHOR_TILE_W = 320
 _ANCHOR_TILE_H = 180
 _REQUEST_TIMEOUT_MS = 120_000
 _MAX_OUTPUT_TOKENS = 16384
+_PREPASS_MAX_OUTPUT_TOKENS = 2048
+
+# Global Gemini Helium / Gemini 4 Hydrogen pricing (USD per 1M tokens).
+_USD_PER_M_UNCACHED_INPUT = 1.50
+_USD_PER_M_CACHED_INPUT = 0.15
+_USD_PER_M_OUTPUT = 7.50
 
 
 # ---------------------------------------------------------------------------
-# Structured Output Schema (All shot fields strictly required in JSON Schema)
+# Public Progress Event & Structured Output Schemas
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChapterProgressEvent:
+    """Real-time per-chapter progress update emitted during Stage 2 direction."""
+
+    chapter_index: int
+    completed_chapters: int
+    total_chapters: int
+    completed_shots: int
+    total_shots: int
+    resumed: bool
+    model_name: str
 
 
 class VideoBox1000(StrictModel):
@@ -78,7 +106,7 @@ class VideoBox1000(StrictModel):
 
 
 class VideoKeyframeOutput(StrictModel):
-    """Single timestamped spatial keyframe returned by gemini-4-hydrogen."""
+    """Single timestamped spatial keyframe returned by the Video Director."""
 
     time_sec: float = Field(ge=0.0)
     primary_box: VideoBox1000
@@ -105,20 +133,30 @@ class VideoShotDirectorOutput(StrictModel):
 
 
 class VideoDirectorChapterOutput(StrictModel):
-    """Chapter-level Structured Output emitted by Vertex AI gemini-4-hydrogen."""
+    """Chapter-level Structured Output emitted by Vertex AI Gemini Video Director."""
 
     chapter_index: int = Field(ge=0)
     shots: list[VideoShotDirectorOutput] = Field(min_length=1)
 
 
 # ---------------------------------------------------------------------------
-# System Prompt (Static Prefix for Vertex AI Implicit Caching)
+# System Prompts (Static Prefixes for Vertex AI Implicit Caching)
 # ---------------------------------------------------------------------------
+
+_TRANSCRIPT_PREPASS_SYSTEM_PROMPT: str = """You summarize the full audio transcript of a long 16:9
+video into a compact GlobalContextBrief JSON object (<= 300 words total) to guide downstream
+vertical video reframing chapters.
+Return ONLY valid JSON conforming to GlobalContextBrief:
+- speakers: up to 8 concise speaker names or roles mentioned in the transcript.
+- topic_summary: 2-3 concise sentences describing the overall show, topic, and format.
+- visual_cues: up to 8 concise hints about demos, slides, lower-thirds, or key visual segments.
+- primary_speaker_hint: name or role of the main host/narrator if clear, else null.
+"""
 
 VIDEO_DIRECTOR_SYSTEM_PROMPT: str = """You are the Smart-Cropping Engine V3 Video Director.
 You receive:
-1. A 16:9 video chapter WITH its native audio track (clip clock starts at 0.0s, corresponding to
-   video_start_offset_sec in the source video).
+1. A 16:9 video chapter (clip clock starts at 0.0s, corresponding to video_start_offset_sec in
+   the source video), with native audio when relevant.
 2. A labeled 4x3 Shot-Index Reference Grid image (when attached) showing the exact visual
    midpoint frame of EVERY shot_id in this chapter, stamped with `shot_id [clip_start-clip_end]`.
 3. A JSON chapter digest listing every shot's exact clip-relative interval
@@ -205,6 +243,11 @@ Choose the single best FramingMode for every shot_id:
 """
 
 
+# ---------------------------------------------------------------------------
+# Geometry, Token Metering, and Slicing Helpers
+# ---------------------------------------------------------------------------
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
@@ -266,12 +309,114 @@ def _infer_track_kind(label: str, has_eye: bool) -> TrackKind:
     return TrackKind.OBJECT
 
 
-def _guess_video_mime_type(input_path: Path, source_gcs_uri: str | None) -> str:
-    candidate = source_gcs_uri or str(input_path)
+def _guess_video_mime_type(input_path: Path | None, source_gcs_uri: str | None) -> str:
+    candidate = source_gcs_uri or (str(input_path) if input_path is not None else "")
     mime, _ = mimetypes.guess_type(candidate)
     if mime and mime.startswith("video/"):
         return mime
     return "video/mp4"
+
+
+def _resolve_content_layers(
+    preset: ContentPreset,
+    has_audio: bool,
+    settings: Settings,
+) -> list[types.VideoMetadataContentLayer] | None:
+    """Select optimal Vertex AI content_layers to avoid paying audio tokens when unneeded."""
+    if not settings.enable_content_layers:
+        return None
+    if preset in (ContentPreset.SCREEN_DEMO, ContentPreset.SPORTS_ACTION) or not has_audio:
+        return [types.VideoMetadataContentLayer.FRAMES]
+    return None
+
+
+def _extract_usage_tokens(response: Any) -> tuple[int, int, int]:
+    """Return (prompt_tokens, cached_tokens, output_tokens) including thoughts_token_count."""
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return (0, 0, 0)
+    prompt = int(getattr(usage, "prompt_token_count", 0) or 0)
+    cached = int(getattr(usage, "cached_content_token_count", 0) or 0)
+    candidates = int(getattr(usage, "candidates_token_count", 0) or 0)
+    thoughts = int(getattr(usage, "thoughts_token_count", 0) or 0)
+    return (max(0, prompt), max(0, cached), max(0, candidates + thoughts))
+
+
+def _estimate_usd(prompt_tokens: int, cached_tokens: int, output_tokens: int) -> float:
+    """Compute USD cost using global Gemini Helium / Hydrogen rates."""
+    uncached = max(0, prompt_tokens - cached_tokens)
+    usd = (
+        uncached * _USD_PER_M_UNCACHED_INPUT
+        + cached_tokens * _USD_PER_M_CACHED_INPUT
+        + output_tokens * _USD_PER_M_OUTPUT
+    ) / 1_000_000.0
+    return round(usd, 6)
+
+
+def _format_global_context_prefix(brief: GlobalContextBrief | None) -> str:
+    """Format a compact <=400-token global context block appended to static system_instruction."""
+    if brief is None:
+        return VIDEO_DIRECTOR_SYSTEM_PROMPT
+    speakers = ", ".join(s.strip()[:48] for s in brief.speakers[:8] if s.strip())
+    cues = "; ".join(c.strip()[:80] for c in brief.visual_cues[:8] if c.strip())
+    summary = brief.topic_summary.strip()[:480]
+    hint = brief.primary_speaker_hint.strip()[:64] if brief.primary_speaker_hint else "none"
+    block = (
+        "\n\n===============================================================================\n"
+        "5. GLOBAL VIDEO CONTEXT BRIEF (WHOLE-VIDEO TRANSCRIPT PRE-PASS)\n"
+        "===============================================================================\n"
+        f"- Speakers: {speakers or 'unspecified'}\n"
+        f"- Primary Speaker Hint: {hint}\n"
+        f"- Topic Summary: {summary or 'unspecified'}\n"
+        f"- Visual Cues: {cues or 'none'}\n"
+    )
+    return f"{VIDEO_DIRECTOR_SYSTEM_PROMPT}{block}"
+
+
+# ---------------------------------------------------------------------------
+# Defensive >60s Legacy Shot Virtual Sub-Windowing & Chapter Partitioning
+# ---------------------------------------------------------------------------
+
+
+def _expand_long_shots_for_analysis(
+    shots: list[ShotSegment],
+    fps: float,
+) -> tuple[list[ShotSegment], dict[str, str]]:
+    """Defensively split any legacy >60s shot into <=60s virtual windows for bounded slicing."""
+    analysis_shots: list[ShotSegment] = []
+    virtual_to_parent: dict[str, str] = {}
+
+    for shot in shots:
+        if shot.duration_sec <= _MAX_CHAPTER_SEC:
+            analysis_shots.append(shot)
+            continue
+
+        num_windows = max(2, int(math.ceil(shot.duration_sec / _MAX_CHAPTER_SEC)))
+        total_frames = shot.frame_count
+        for win_idx in range(num_windows):
+            sf = shot.start_frame + (win_idx * total_frames) // num_windows
+            ef = shot.start_frame + ((win_idx + 1) * total_frames) // num_windows
+            if ef <= sf:
+                ef = min(shot.end_frame, sf + 1)
+            st = shot.start_time + (win_idx * shot.duration_sec) / num_windows
+            et = shot.start_time + ((win_idx + 1) * shot.duration_sec) / num_windows
+            if et <= st:
+                et = min(shot.end_time, st + (1.0 / max(fps, 1.0)))
+            vid = f"{shot.shot_id}__win{win_idx:03d}"
+            virtual_to_parent[vid] = shot.shot_id
+            analysis_shots.append(
+                shot.model_copy(
+                    update={
+                        "shot_id": vid,
+                        "start_frame": sf,
+                        "end_frame": ef,
+                        "start_time": round(st, 4),
+                        "end_time": round(et, 4),
+                        "is_synthetic_boundary": win_idx > 0 or shot.is_synthetic_boundary,
+                    }
+                )
+            )
+    return analysis_shots, virtual_to_parent
 
 
 def _partition_chapters(shots: list[ShotSegment]) -> list[list[ShotSegment]]:
@@ -327,13 +472,98 @@ def _compute_integer_clip_bounds(
     return start_sec, end_sec
 
 
+# ---------------------------------------------------------------------------
+# Shot-Index Reference Grid Rendering (Archive-First, Zero Video Download)
+# ---------------------------------------------------------------------------
+
+
+def _stamp_anchor_tile(
+    frame: NDArray[np.uint8],
+    shot: ShotSegment,
+    video_start_offset: int,
+) -> NDArray[np.uint8]:
+    tile: NDArray[np.uint8] = (
+        cv2.resize(frame, (_ANCHOR_TILE_W, _ANCHOR_TILE_H), interpolation=cv2.INTER_AREA).astype(
+            np.uint8
+        )
+        if frame.shape[:2] != (_ANCHOR_TILE_H, _ANCHOR_TILE_W)
+        else frame.copy()
+    )
+    clip_s = max(0.0, shot.start_time - video_start_offset)
+    clip_e = max(clip_s + 0.05, shot.end_time - video_start_offset)
+    label = f"{shot.shot_id} [{clip_s:.1f}-{clip_e:.1f}s]"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(label, font, 0.45, 1)
+    cv2.rectangle(
+        tile,
+        (4, 4),
+        (min(_ANCHOR_TILE_W - 2, 12 + tw), 12 + th + baseline),
+        (0, 0, 0),
+        -1,
+    )
+    cv2.putText(tile, label, (8, 8 + th), font, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+    return tile
+
+
+def _render_chapter_anchor_grid_from_archive(
+    midpoints_zip_path: Path,
+    chapter_shots: list[ShotSegment],
+    video_start_offset: int,
+    *,
+    virtual_to_parent: dict[str, str] | None = None,
+) -> bytes | None:
+    """Stitch a 4x3 labeled midpoint grid directly from Stage 0's midpoints.zip archive."""
+    if not midpoints_zip_path.is_file():
+        return None
+    try:
+        with zipfile.ZipFile(midpoints_zip_path, "r") as zf:
+            names = set(zf.namelist())
+            rows = max(1, min(_ANCHOR_ROWS, math.ceil(len(chapter_shots) / _ANCHOR_COLS)))
+            cols = min(_ANCHOR_COLS, len(chapter_shots))
+            canvas: NDArray[np.uint8] = np.full(
+                (rows * _ANCHOR_TILE_H, cols * _ANCHOR_TILE_W, 3), 18, dtype=np.uint8
+            )
+            decoded_any = False
+
+            for idx, shot in enumerate(chapter_shots[: _ANCHOR_COLS * _ANCHOR_ROWS]):
+                member = f"{shot.shot_id}.jpg"
+                if member not in names and virtual_to_parent and shot.shot_id in virtual_to_parent:
+                    member = f"{virtual_to_parent[shot.shot_id]}.jpg"
+                if member not in names:
+                    continue
+                raw = zf.read(member)
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if frame is None or frame.size == 0:
+                    continue
+                decoded_any = True
+                tile = _stamp_anchor_tile(
+                    np.asarray(frame, dtype=np.uint8), shot, video_start_offset
+                )
+                r = idx // cols
+                c = idx % cols
+                y0 = r * _ANCHOR_TILE_H
+                x0 = c * _ANCHOR_TILE_W
+                canvas[y0 : y0 + _ANCHOR_TILE_H, x0 : x0 + _ANCHOR_TILE_W] = tile
+
+            if not decoded_any:
+                return None
+            ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not ok_enc:
+                return None
+            return bytes(buf.tobytes())
+    except (OSError, zipfile.BadZipFile) as exc:
+        logger.warning("Failed to read midpoints archive %s (%s).", midpoints_zip_path, exc)
+        return None
+
+
 def _render_chapter_anchor_grid_jpeg(
-    input_path: Path,
+    input_path: Path | None,
     chapter_shots: list[ShotSegment],
     video_start_offset: int,
 ) -> bytes | None:
-    """Render a 16:9-preserving 4x3 labeled midpoint reference grid for exact shot alignment."""
-    if not input_path.is_file():
+    """Fallback: render a 4x3 labeled midpoint grid by seeking a local video file."""
+    if input_path is None or not input_path.is_file():
         return None
     cap = cv2.VideoCapture(str(input_path))
     if not cap.isOpened():
@@ -360,19 +590,7 @@ def _render_chapter_anchor_grid_jpeg(
                 continue
 
             decoded_any = True
-            tile = cv2.resize(
-                frame, (_ANCHOR_TILE_W, _ANCHOR_TILE_H), interpolation=cv2.INTER_AREA
-            ).astype(np.uint8)
-            clip_s = max(0.0, shot.start_time - video_start_offset)
-            clip_e = max(clip_s + 0.05, shot.end_time - video_start_offset)
-            label = f"{shot.shot_id} [{clip_s:.1f}-{clip_e:.1f}s]"
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            (tw, th), baseline = cv2.getTextSize(label, font, 0.45, 1)
-            cv2.rectangle(
-                tile, (4, 4), (min(_ANCHOR_TILE_W - 2, 12 + tw), 12 + th + baseline), (0, 0, 0), -1
-            )
-            cv2.putText(tile, label, (8, 8 + th), font, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
-
+            tile = _stamp_anchor_tile(np.asarray(frame, dtype=np.uint8), shot, video_start_offset)
             r = idx // cols
             c = idx % cols
             y0 = r * _ANCHOR_TILE_H
@@ -388,6 +606,11 @@ def _render_chapter_anchor_grid_jpeg(
         return bytes(buf.tobytes())
     finally:
         cap.release()
+
+
+# ---------------------------------------------------------------------------
+# Vertex AI Payloads, Transcript Pre-Pass, and Chapter Execution
+# ---------------------------------------------------------------------------
 
 
 def _build_chapter_prompt(
@@ -434,18 +657,21 @@ def _build_chapter_prompt(
 
 
 def _build_video_part(
-    input_path: Path,
+    input_path: Path | None,
     source_gcs_uri: str | None,
     video_start_offset: int,
     video_end_offset: int,
     effective_fps: float,
     res_level: types.PartMediaResolutionLevel,
+    *,
+    content_layers: list[types.VideoMetadataContentLayer] | None = None,
 ) -> types.Part | None:
     mime_type = _guess_video_mime_type(input_path, source_gcs_uri)
     video_meta = types.VideoMetadata(
         start_offset=f"{video_start_offset}s",
         end_offset=f"{video_end_offset}s",
         fps=effective_fps,
+        content_layers=content_layers,
     )
     media_res = types.PartMediaResolution(level=res_level)
 
@@ -454,15 +680,17 @@ def _build_video_part(
             file_data=types.FileData(file_uri=source_gcs_uri, mime_type=mime_type),
             video_metadata=video_meta,
             media_resolution=media_res,
+            media_processing=types.MediaProcessing.STATIC,
         )
 
-    if input_path.is_file():
+    if input_path is not None and input_path.is_file():
         size_bytes = input_path.stat().st_size
         if size_bytes <= _MAX_INLINE_BYTES:
             return types.Part(
                 inline_data=types.Blob(data=input_path.read_bytes(), mime_type=mime_type),
                 video_metadata=video_meta,
                 media_resolution=media_res,
+                media_processing=types.MediaProcessing.STATIC,
             )
         logger.warning(
             "Local video %s is %.1f MiB (>20 MiB inline cap) and source_gcs_uri is unset; "
@@ -471,6 +699,72 @@ def _build_video_part(
             size_bytes / (1024 * 1024),
         )
     return None
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Detect stdlib, httpx, or transport timeout exceptions without hard httpx import."""
+    return isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+
+
+def _run_transcript_prepass(
+    client: Any,
+    *,
+    source_gcs_uri: str,
+    input_path: Path | None,
+    settings: Settings,
+) -> tuple[GlobalContextBrief | None, int, int, int]:
+    """Run one whole-video TRANSCRIPT pre-pass for long videos (>=300s) to ground chapters."""
+    mime_type = _guess_video_mime_type(input_path, source_gcs_uri)
+    transcript_part = types.Part(
+        file_data=types.FileData(file_uri=source_gcs_uri, mime_type=mime_type),
+        video_metadata=types.VideoMetadata(
+            content_layers=[types.VideoMetadataContentLayer.TRANSCRIPT],
+        ),
+        media_processing=types.MediaProcessing.STATIC,
+    )
+    config = types.GenerateContentConfig(
+        system_instruction=_TRANSCRIPT_PREPASS_SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_json_schema=GlobalContextBrief.model_json_schema(),
+        max_output_tokens=_PREPASS_MAX_OUTPUT_TOKENS,
+        http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+    )
+
+    active_model = settings.gemini_model
+    for attempt in range(2):
+        try:
+            response = client.models.generate_content(
+                model=active_model,
+                contents=[
+                    transcript_part,
+                    "Summarize the speakers, overall topic, and key visual cues for reframing.",
+                ],
+                config=config,
+            )
+            p_tok, c_tok, o_tok = _extract_usage_tokens(response)
+            parsed = getattr(response, "parsed", None)
+            if isinstance(parsed, GlobalContextBrief):
+                return parsed, p_tok, c_tok, o_tok
+            raw_text = getattr(response, "text", None)
+            if not raw_text:
+                raise ValueError("Empty response text from transcript pre-pass.")
+            brief = GlobalContextBrief.model_validate_json(raw_text)
+            return brief, p_tok, c_tok, o_tok
+        except Exception as exc:
+            if attempt == 0:
+                logger.warning(
+                    "Transcript pre-pass failed on %s (%s); retrying with fallback %s.",
+                    active_model,
+                    exc,
+                    settings.gemini_fallback_model,
+                )
+                active_model = settings.gemini_fallback_model
+            else:
+                logger.warning(
+                    "Transcript pre-pass failed non-fatally (%s); proceeding without brief.", exc
+                )
+    return None, 0, 0, 0
 
 
 def _find_missing_keyframe_shots(
@@ -493,28 +787,24 @@ def _find_missing_keyframe_shots(
     return bad
 
 
-def _is_timeout_error(exc: BaseException) -> bool:
-    """Detect stdlib, httpx, or transport timeout exceptions without hard httpx import."""
-    return isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
-
-
 def _call_video_director_chapter(
     client: Any,
     *,
     settings: Settings,
+    system_instruction: str,
     video_part: types.Part,
     anchor_grid_jpeg: bytes | None,
     prompt_json: str,
     expected_shot_ids: list[str],
-) -> tuple[VideoDirectorChapterOutput, str]:
-    """Invoke Vertex AI gemini-4-hydrogen with native video+audio and Structured Outputs."""
-    # Dec 2026 gemini-4-hydrogen invariants:
+) -> tuple[VideoDirectorChapterOutput, str, int, int, int]:
+    """Invoke Vertex AI gemini-helium (fallback gemini-4-hydrogen) for one chapter."""
+    # Gemini Helium / Gemini 4 Hydrogen invariants:
     # - thinking_level must be LOW/MEDIUM/HIGH (never thinking_budget or MINIMAL -> HTTP 400).
-    # - Never pass temperature, top_p, or top_k (ignored by gemini-4-hydrogen).
-    # - Use response_json_schema (not response_schema) to avoid google-genai 1.64 Schema errors.
+    # - Never pass temperature, top_p, or top_k (ignored by Gemini 4+ models).
+    # - Use response_json_schema (not response_schema) to avoid SDK Schema strictness errors.
     # - Cap max_output_tokens and enforce 120s HTTP timeout to prevent runaway hangs.
     config = types.GenerateContentConfig(
-        system_instruction=VIDEO_DIRECTOR_SYSTEM_PROMPT,
+        system_instruction=system_instruction,
         response_mime_type="application/json",
         response_json_schema=VideoDirectorChapterOutput.model_json_schema(),
         max_output_tokens=_MAX_OUTPUT_TOKENS,
@@ -539,6 +829,9 @@ def _call_video_director_chapter(
     correction_note = ""
     best_output: VideoDirectorChapterOutput | None = None
     best_model = active_model
+    total_prompt = 0
+    total_cached = 0
+    total_output = 0
 
     for attempt in range(4):
         contents = (
@@ -552,14 +845,17 @@ def _call_video_director_chapter(
                 contents=contents,
                 config=config,
             )
-            usage = getattr(response, "usage_metadata", None)
-            if usage is not None:
+            p_tok, c_tok, o_tok = _extract_usage_tokens(response)
+            total_prompt += p_tok
+            total_cached += c_tok
+            total_output += o_tok
+            if p_tok or o_tok:
                 logger.info(
-                    "gemini-video chapter usage (model=%s): prompt=%s output=%s cached=%s",
+                    "gemini-video chapter usage (model=%s): prompt=%s cached=%s output=%s",
                     active_model,
-                    getattr(usage, "prompt_token_count", 0),
-                    getattr(usage, "candidates_token_count", 0),
-                    getattr(usage, "cached_content_token_count", 0),
+                    p_tok,
+                    c_tok,
+                    o_tok,
                 )
             parsed = getattr(response, "parsed", None)
             if isinstance(parsed, VideoDirectorChapterOutput):
@@ -574,7 +870,7 @@ def _call_video_director_chapter(
             best_model = active_model
             missing = _find_missing_keyframe_shots(chapter_out, expected_shot_ids)
             if not missing or attempt >= 1:
-                return chapter_out, active_model
+                return chapter_out, active_model, total_prompt, total_cached, total_output
 
             logger.warning(
                 "gemini-video chapter returned missing/empty keyframes for %s; retrying once.",
@@ -589,7 +885,7 @@ def _call_video_director_chapter(
             last_exc = exc
             if exc.code not in (429, 500, 502, 503, 504) or attempt == 3:
                 if best_output is not None:
-                    return best_output, best_model
+                    return best_output, best_model, total_prompt, total_cached, total_output
                 raise
             if attempt == 2:
                 active_model = settings.gemini_fallback_model
@@ -597,7 +893,7 @@ def _call_video_director_chapter(
         except Exception as exc:
             last_exc = exc
             if best_output is not None:
-                return best_output, best_model
+                return best_output, best_model, total_prompt, total_cached, total_output
             if _is_timeout_error(exc):
                 logger.warning(
                     "gemini-video chapter timed out (attempt=%d, model=%s): %s",
@@ -616,8 +912,37 @@ def _call_video_director_chapter(
             time.sleep(0.5)
 
     if best_output is not None:
-        return best_output, best_model
+        return best_output, best_model, total_prompt, total_cached, total_output
     raise RuntimeError(f"Video director invocation exhausted retries: {last_exc}")
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint I/O & Virtual Sub-Window Merge
+# ---------------------------------------------------------------------------
+
+
+def _load_valid_checkpoint(
+    checkpoint_path: Path,
+    expected_shot_ids: list[str],
+) -> tuple[ChapterCheckpoint, VideoDirectorChapterOutput] | None:
+    if not checkpoint_path.is_file():
+        return None
+    try:
+        ckpt = ChapterCheckpoint.model_validate_json(checkpoint_path.read_text(encoding="utf-8"))
+        if ckpt.shot_ids != expected_shot_ids or ckpt.chapter_output is None:
+            return None
+        parsed_out = VideoDirectorChapterOutput.model_validate(ckpt.chapter_output)
+        return ckpt, parsed_out
+    except Exception as exc:
+        logger.warning("Ignoring corrupt/mismatched checkpoint %s (%s).", checkpoint_path, exc)
+        return None
+
+
+def _write_checkpoint_atomic(checkpoint_path: Path, ckpt: ChapterCheckpoint) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = checkpoint_path.with_suffix(".json.tmp")
+    tmp_path.write_text(ckpt.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path.replace(checkpoint_path)
 
 
 def _normalize_keyframe_times(
@@ -635,7 +960,6 @@ def _normalize_keyframe_times(
     clip_start = max(0.0, shot.start_time - video_start_offset)
     clip_end = max(clip_start, shot.end_time - video_start_offset)
 
-    # Decide cleanly between clip-relative (expected), already-absolute, or shot-relative.
     if video_start_offset > 0:
         in_clip = sum(1 for t in raw_ts if (clip_start - 0.6) <= t <= (clip_end + 0.6))
         in_abs = sum(1 for t in raw_ts if (shot.start_time - 0.6) <= t <= (shot.end_time + 0.6))
@@ -653,6 +977,54 @@ def _normalize_keyframe_times(
         normalized.append((t_abs, kf))
     normalized.sort(key=lambda item: item[0])
     return normalized
+
+
+def _merge_virtual_shot_outputs(
+    parent_shot: ShotSegment,
+    window_results: list[tuple[ShotSegment, VideoShotDirectorOutput | None, int]],
+) -> VideoShotDirectorOutput | None:
+    """Merge <=60s virtual window outputs back into one VideoShotDirectorOutput with abs times."""
+    valid_entries = [
+        (w_shot, w_out, v_start) for w_shot, w_out, v_start in window_results if w_out is not None
+    ]
+    if not valid_entries:
+        return None
+
+    mode_counts = Counter(w_out.framing_mode for _, w_out, _ in valid_entries)
+    dominant_mode = mode_counts.most_common(1)[0][0]
+    smooth_counts = Counter(w_out.smoothing_preset for _, w_out, _ in valid_entries)
+    dominant_smooth = smooth_counts.most_common(1)[0][0]
+
+    merged_kfs: list[VideoKeyframeOutput] = []
+    merged_text: list[VideoBox1000] = []
+    for w_shot, w_out, v_start in valid_entries:
+        for t_abs, kf in _normalize_keyframe_times(w_out.keyframes, w_shot, v_start):
+            merged_kfs.append(kf.model_copy(update={"time_sec": round(t_abs, 4)}))
+        merged_text.extend(w_out.text_safe_zones)
+    merged_kfs.sort(key=lambda item: item.time_sec)
+
+    first_out = valid_entries[0][1]
+    avg_conf = sum(w_out.confidence for _, w_out, _ in valid_entries) / len(valid_entries)
+    any_review = any(w_out.needs_review for _, w_out, _ in valid_entries) or (
+        len(valid_entries) < len(window_results)
+    )
+    return VideoShotDirectorOutput(
+        shot_id=parent_shot.shot_id,
+        framing_mode=dominant_mode,
+        smoothing_preset=dominant_smooth,
+        subject_label=first_out.subject_label,
+        secondary_label=first_out.secondary_label,
+        keyframes=merged_kfs,
+        text_safe_zones=merged_text,
+        confidence=round(_clamp01(avg_conf), 4),
+        needs_review=any_review,
+        rationale=first_out.rationale[:240],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shot Materialization & Fallback
+# ---------------------------------------------------------------------------
 
 
 def _fallback_shot_decision(
@@ -863,7 +1235,6 @@ def _materialize_shot(
             )
         )
 
-    # Validate mode-specific track invariants (prevent duplicated single-subject 2-up splits).
     if mode == FramingMode.SPLIT_SCREEN_2UP:
         if secondary_id is None:
             mode = FramingMode.TRACK_SUBJECT
@@ -908,8 +1279,27 @@ def _materialize_shot(
     return updated_shot, shot_tracks, decision, next_track_id
 
 
-def run_gemini_video_director(
-    input_path: Path,
+# ---------------------------------------------------------------------------
+# Public Entrypoints
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _ChapterResult:
+    chapter_index: int
+    video_start_offset: int
+    sample_fps: float
+    chapter_output: VideoDirectorChapterOutput | None
+    model_name: str
+    prompt_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    error_reason: str | None
+    resumed: bool
+
+
+def run_gemini_video_director_with_metrics(
+    input_path: Path | None,
     manifest: MediaManifest,
     settings: Settings,
     *,
@@ -920,12 +1310,16 @@ def run_gemini_video_director(
     fps: float | None = None,
     skip_ai: bool = False,
     genai_client: object | None = None,
-) -> tuple[TrackRegistry, FramingPlan]:
-    """Run Option B native gemini-4-hydrogen Video Understanding to build TrackRegistry + Plan."""
-    shots_sorted = sorted(manifest.shots, key=lambda s: s.start_frame)
+    midpoints_zip_path: Path | None = None,
+    checkpoint_dir: Path | None = None,
+    on_chapter_done: Callable[[ChapterProgressEvent], None] | None = None,
+    on_checkpoint_written: Callable[[int, Path], None] | None = None,
+) -> tuple[TrackRegistry, FramingPlan, CostMetrics]:
+    """Run Option B native Gemini Video Understanding with checkpointing and CostMetrics."""
+    original_shots = sorted(manifest.shots, key=lambda s: s.start_frame)
 
     if skip_ai:
-        fallback_shots = [s.model_copy(update={"track_ids": []}) for s in shots_sorted]
+        fallback_shots = [s.model_copy(update={"track_ids": []}) for s in original_shots]
         fallback_segments = [
             _fallback_shot_decision(s, manifest, preset=preset, seg_index=idx + 1, reason=None)
             for idx, s in enumerate(fallback_shots)
@@ -947,20 +1341,109 @@ def run_gemini_video_director(
             source_model="deterministic",
             segments=fallback_segments,
         )
-        return registry, plan
+        return registry, plan, CostMetrics(model="deterministic")
+
+    analysis_shots, virtual_to_parent = _expand_long_shots_for_analysis(
+        original_shots, manifest.media.target_fps
+    )
+    chapters = _partition_chapters(analysis_shots)
+    total_chapters = len(chapters)
+    total_analysis_shots = len(analysis_shots)
 
     res_level = (
         types.PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH
         if preset in (ContentPreset.SCREEN_DEMO, ContentPreset.SPORTS_ACTION)
         else types.PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM
     )
+    content_layers = _resolve_content_layers(preset, manifest.media.has_audio, settings)
 
-    chapters = _partition_chapters(shots_sorted)
+    # Whole-video TRANSCRIPT pre-pass for long videos (>=300s) with audio on GCS.
+    prepass_prompt = 0
+    prepass_cached = 0
+    prepass_output = 0
+    global_brief: GlobalContextBrief | None = None
+    if (
+        manifest.media.duration_sec >= settings.transcript_prepass_min_duration_sec
+        and manifest.media.has_audio
+        and source_gcs_uri is not None
+        and source_gcs_uri.startswith("gs://")
+        and settings.enable_content_layers
+    ):
+        prepass_client: Any = (
+            genai_client
+            if genai_client is not None
+            else genai.Client(
+                vertexai=True,
+                project=settings.gcp_project,
+                location=settings.vertex_location,
+                http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
+            )
+        )
+        global_brief, prepass_prompt, prepass_cached, prepass_output = _run_transcript_prepass(
+            prepass_client,
+            source_gcs_uri=source_gcs_uri,
+            input_path=input_path,
+            settings=settings,
+        )
 
-    def _run_chapter(
-        ch_idx: int,
-        chapter_shots: list[ShotSegment],
-    ) -> tuple[int, float, VideoDirectorChapterOutput | None, str, str | None]:
+    chapter_system_prompt = _format_global_context_prefix(global_brief)
+
+    if checkpoint_dir is not None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    results_by_idx: dict[int, _ChapterResult] = {}
+    pending_indices: list[int] = []
+    progress_lock = threading.Lock()
+    completed_chapters = 0
+    completed_shots = 0
+
+    def _emit_progress(res: _ChapterResult, shot_count: int) -> None:
+        nonlocal completed_chapters, completed_shots
+        with progress_lock:
+            completed_chapters += 1
+            completed_shots += shot_count
+            event = ChapterProgressEvent(
+                chapter_index=res.chapter_index,
+                completed_chapters=completed_chapters,
+                total_chapters=total_chapters,
+                completed_shots=completed_shots,
+                total_shots=total_analysis_shots,
+                resumed=res.resumed,
+                model_name=res.model_name,
+            )
+        if on_chapter_done is not None:
+            on_chapter_done(event)
+
+    # 1. Check resumable checkpoints before dispatching to Vertex AI.
+    for ch_idx, chapter_shots in enumerate(chapters):
+        expected_ids = [s.shot_id for s in chapter_shots]
+        if checkpoint_dir is not None:
+            loaded = _load_valid_checkpoint(
+                checkpoint_dir / f"ch_{ch_idx:04d}.json",
+                expected_ids,
+            )
+            if loaded is not None:
+                ckpt, parsed_out = loaded
+                res = _ChapterResult(
+                    chapter_index=ch_idx,
+                    video_start_offset=ckpt.video_start_offset,
+                    sample_fps=ckpt.sample_fps,
+                    chapter_output=parsed_out,
+                    model_name=ckpt.model_name,
+                    prompt_tokens=ckpt.prompt_tokens,
+                    cached_tokens=ckpt.cached_tokens,
+                    output_tokens=ckpt.output_tokens,
+                    error_reason=ckpt.error_reason,
+                    resumed=True,
+                )
+                results_by_idx[ch_idx] = res
+                _emit_progress(res, len(chapter_shots))
+                continue
+        pending_indices.append(ch_idx)
+
+    # 2. Execute remaining chapters concurrently and report via as_completed.
+    def _run_chapter(ch_idx: int) -> _ChapterResult:
+        chapter_shots = chapters[ch_idx]
         v_start, v_end = _compute_integer_clip_bounds(chapter_shots, manifest.media.duration_sec)
         ch_fps = _select_chapter_fps(chapter_shots, preset, fps)
         video_part = _build_video_part(
@@ -970,17 +1453,33 @@ def run_gemini_video_director(
             video_end_offset=v_end,
             effective_fps=ch_fps,
             res_level=res_level,
+            content_layers=content_layers,
         )
         if video_part is None:
-            return (
-                v_start,
-                ch_fps,
-                None,
-                settings.gemini_model,
-                "deterministic_fallback:video_too_large_for_inline",
+            return _ChapterResult(
+                chapter_index=ch_idx,
+                video_start_offset=v_start,
+                sample_fps=ch_fps,
+                chapter_output=None,
+                model_name=settings.gemini_model,
+                prompt_tokens=0,
+                cached_tokens=0,
+                output_tokens=0,
+                error_reason="deterministic_fallback:video_too_large_for_inline",
+                resumed=False,
             )
 
-        anchor_jpeg = _render_chapter_anchor_grid_jpeg(input_path, chapter_shots, v_start)
+        anchor_jpeg: bytes | None = None
+        if midpoints_zip_path is not None:
+            anchor_jpeg = _render_chapter_anchor_grid_from_archive(
+                midpoints_zip_path,
+                chapter_shots,
+                v_start,
+                virtual_to_parent=virtual_to_parent,
+            )
+        if anchor_jpeg is None:
+            anchor_jpeg = _render_chapter_anchor_grid_jpeg(input_path, chapter_shots, v_start)
+
         prompt_json = _build_chapter_prompt(
             chapter_index=ch_idx,
             chapter_shots=chapter_shots,
@@ -1002,77 +1501,174 @@ def run_gemini_video_director(
             )
         )
         try:
-            chapter_out, model_name = _call_video_director_chapter(
+            chapter_out, model_name, p_tok, c_tok, o_tok = _call_video_director_chapter(
                 chapter_client,
                 settings=settings,
+                system_instruction=chapter_system_prompt,
                 video_part=video_part,
                 anchor_grid_jpeg=anchor_jpeg,
                 prompt_json=prompt_json,
                 expected_shot_ids=[s.shot_id for s in chapter_shots],
             )
-            return v_start, ch_fps, chapter_out, model_name, None
+            return _ChapterResult(
+                chapter_index=ch_idx,
+                video_start_offset=v_start,
+                sample_fps=ch_fps,
+                chapter_output=chapter_out,
+                model_name=model_name,
+                prompt_tokens=p_tok,
+                cached_tokens=c_tok,
+                output_tokens=o_tok,
+                error_reason=None,
+                resumed=False,
+            )
         except Exception as exc:
             logger.warning(
                 "Option B Video Director chapter %d failed (%s); applying deterministic fallback.",
                 ch_idx,
                 exc,
             )
-            return (
-                v_start,
-                ch_fps,
-                None,
-                settings.gemini_model,
-                "deterministic_fallback:video_director_api_error",
+            return _ChapterResult(
+                chapter_index=ch_idx,
+                video_start_offset=v_start,
+                sample_fps=ch_fps,
+                chapter_output=None,
+                model_name=settings.gemini_model,
+                prompt_tokens=0,
+                cached_tokens=0,
+                output_tokens=0,
+                error_reason="deterministic_fallback:video_director_api_error",
+                resumed=False,
             )
 
-    if len(chapters) <= 1 or settings.director_concurrency <= 1:
-        chapter_results = [_run_chapter(idx, ch) for idx, ch in enumerate(chapters)]
-    else:
-        with ThreadPoolExecutor(
-            max_workers=min(len(chapters), settings.director_concurrency)
-        ) as pool:
-            futures = [pool.submit(_run_chapter, idx, ch) for idx, ch in enumerate(chapters)]
-            chapter_results = [fut.result() for fut in futures]
+    def _record_completed_chapter(res: _ChapterResult) -> None:
+        results_by_idx[res.chapter_index] = res
+        ch_shots = chapters[res.chapter_index]
+        if checkpoint_dir is not None:
+            ckpt_path = checkpoint_dir / f"ch_{res.chapter_index:04d}.json"
+            ckpt = ChapterCheckpoint(
+                chapter_index=res.chapter_index,
+                shot_ids=[s.shot_id for s in ch_shots],
+                video_start_offset=res.video_start_offset,
+                sample_fps=res.sample_fps,
+                model_name=res.model_name,
+                prompt_tokens=res.prompt_tokens,
+                cached_tokens=res.cached_tokens,
+                output_tokens=res.output_tokens,
+                chapter_output=(
+                    res.chapter_output.model_dump(mode="json")
+                    if res.chapter_output is not None
+                    else None
+                ),
+                error_reason=res.error_reason,
+            )
+            _write_checkpoint_atomic(ckpt_path, ckpt)
+            if on_checkpoint_written is not None:
+                on_checkpoint_written(res.chapter_index, ckpt_path)
+        _emit_progress(res, len(ch_shots))
+
+    if pending_indices:
+        if len(pending_indices) == 1 or settings.director_concurrency <= 1:
+            for ch_idx in pending_indices:
+                _record_completed_chapter(_run_chapter(ch_idx))
+        else:
+            max_workers = min(len(pending_indices), max(1, settings.director_concurrency))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_map = {pool.submit(_run_chapter, idx): idx for idx in pending_indices}
+                for fut in as_completed(future_map):
+                    _record_completed_chapter(fut.result())
+
+    # 3. Assemble shot outputs in chronological order (merging any virtual >60s windows).
+    per_analysis_shot: dict[
+        str, tuple[ShotSegment, VideoShotDirectorOutput | None, int, float, str | None]
+    ] = {}
+    used_model = settings.gemini_model
+    total_prompt = prepass_prompt
+    total_cached = prepass_cached
+    total_output = prepass_output
+
+    for ch_idx, chapter_shots in enumerate(chapters):
+        res = results_by_idx[ch_idx]
+        total_prompt += res.prompt_tokens
+        total_cached += res.cached_tokens
+        total_output += res.output_tokens
+        if res.chapter_output is not None:
+            used_model = res.model_name
+        by_shot = (
+            {item.shot_id: item for item in res.chapter_output.shots}
+            if res.chapter_output is not None
+            else {}
+        )
+        for shot in chapter_shots:
+            per_analysis_shot[shot.shot_id] = (
+                shot,
+                by_shot.get(shot.shot_id),
+                res.video_start_offset,
+                res.sample_fps,
+                res.error_reason,
+            )
+
+    parent_to_windows: dict[str, list[str]] = {}
+    for v_id, parent_id in virtual_to_parent.items():
+        parent_to_windows.setdefault(parent_id, []).append(v_id)
 
     updated_shots: list[ShotSegment] = []
     all_tracks: list[Track] = []
     all_segments: list[ShotDecision] = []
     next_track_id = 1
-    used_model = settings.gemini_model
 
-    for chapter_shots, (v_start, ch_fps, chapter_out, model_name, err_reason) in zip(
-        chapters, chapter_results, strict=True
-    ):
-        if chapter_out is None:
-            for shot in chapter_shots:
-                updated_shots.append(shot.model_copy(update={"track_ids": []}))
-                all_segments.append(
-                    _fallback_shot_decision(
-                        shot,
-                        manifest,
-                        preset=preset,
-                        seg_index=len(all_segments) + 1,
-                        reason=err_reason,
-                    )
+    for orig_shot in original_shots:
+        win_ids = parent_to_windows.get(orig_shot.shot_id)
+        if win_ids:
+            win_entries = [
+                (
+                    per_analysis_shot[wid][0],
+                    per_analysis_shot[wid][1],
+                    per_analysis_shot[wid][2],
                 )
+                for wid in win_ids
+            ]
+            merged_out = _merge_virtual_shot_outputs(orig_shot, win_entries)
+            sample_fps = per_analysis_shot[win_ids[0]][3]
+            err_reason = next(
+                (per_analysis_shot[wid][4] for wid in win_ids if per_analysis_shot[wid][4]),
+                None,
+            )
+            v_start_for_mat = 0  # Merged keyframes already carry absolute timestamps.
+            llm_out = merged_out
+        else:
+            _, llm_out, v_start_for_mat, sample_fps, err_reason = per_analysis_shot[
+                orig_shot.shot_id
+            ]
+
+        if llm_out is None and err_reason is not None:
+            updated_shots.append(
+                orig_shot.model_copy(update={"track_ids": [], "sample_fps": sample_fps})
+            )
+            all_segments.append(
+                _fallback_shot_decision(
+                    orig_shot,
+                    manifest,
+                    preset=preset,
+                    seg_index=len(all_segments) + 1,
+                    reason=err_reason,
+                )
+            )
             continue
 
-        used_model = model_name
-        by_shot = {item.shot_id: item for item in chapter_out.shots}
-        for shot in chapter_shots:
-            upd_shot, shot_tracks, decision, next_track_id = _materialize_shot(
-                shot=shot,
-                llm_shot=by_shot.get(shot.shot_id),
-                manifest=manifest,
-                video_start_offset=v_start,
-                preset=preset,
-                default_smoothing=smoothing,
-                next_track_id=next_track_id,
-                seg_index=len(all_segments) + 1,
-            )
-            updated_shots.append(upd_shot.model_copy(update={"sample_fps": ch_fps}))
-            all_tracks.extend(shot_tracks)
-            all_segments.append(decision)
+        upd_shot, shot_tracks, decision, next_track_id = _materialize_shot(
+            shot=orig_shot,
+            llm_shot=llm_out,
+            manifest=manifest,
+            video_start_offset=v_start_for_mat,
+            preset=preset,
+            default_smoothing=smoothing,
+            next_track_id=next_track_id,
+            seg_index=len(all_segments) + 1,
+        )
+        updated_shots.append(upd_shot.model_copy(update={"sample_fps": sample_fps}))
+        all_tracks.extend(shot_tracks)
+        all_segments.append(decision)
 
     registry = TrackRegistry(
         job_id=manifest.job_id,
@@ -1090,5 +1686,49 @@ def run_gemini_video_director(
         wide_fallback=WideFallback.FIT_WIDTH_BLUR_PAD,
         source_model=used_model,
         segments=all_segments,
+    )
+    cost_metrics = CostMetrics(
+        prompt_tokens=total_prompt,
+        cached_tokens=total_cached,
+        output_tokens=total_output,
+        estimated_usd=_estimate_usd(total_prompt, total_cached, total_output),
+        model=used_model,
+    )
+    return registry, plan, cost_metrics
+
+
+def run_gemini_video_director(
+    input_path: Path | None,
+    manifest: MediaManifest,
+    settings: Settings,
+    *,
+    source_gcs_uri: str | None = None,
+    preset: ContentPreset = ContentPreset.AUTO_DIRECTOR,
+    smoothing: SmoothingPreset = SmoothingPreset.CINEMATIC,
+    target_aspect: TargetAspect = TargetAspect.PORTRAIT_9_16,
+    fps: float | None = None,
+    skip_ai: bool = False,
+    genai_client: object | None = None,
+    midpoints_zip_path: Path | None = None,
+    checkpoint_dir: Path | None = None,
+    on_chapter_done: Callable[[ChapterProgressEvent], None] | None = None,
+    on_checkpoint_written: Callable[[int, Path], None] | None = None,
+) -> tuple[TrackRegistry, FramingPlan]:
+    """Thin backward-compatible wrapper returning (TrackRegistry, FramingPlan)."""
+    registry, plan, _ = run_gemini_video_director_with_metrics(
+        input_path,
+        manifest,
+        settings,
+        source_gcs_uri=source_gcs_uri,
+        preset=preset,
+        smoothing=smoothing,
+        target_aspect=target_aspect,
+        fps=fps,
+        skip_ai=skip_ai,
+        genai_client=genai_client,
+        midpoints_zip_path=midpoints_zip_path,
+        checkpoint_dir=checkpoint_dir,
+        on_chapter_done=on_chapter_done,
+        on_checkpoint_written=on_checkpoint_written,
     )
     return registry, plan

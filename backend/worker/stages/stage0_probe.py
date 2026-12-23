@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
+import zipfile
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from scenedetect import AdaptiveDetector, SceneManager, ThresholdDetector, open_video
 
+from app.core.config import Settings
 from app.models.contracts import (
     MediaManifest,
     MediaProfile,
@@ -397,15 +402,273 @@ def detect_active_rect(
     )
 
 
+def _union_and_guard_boxes(
+    detected_boxes: list[tuple[float, float, float, float]],
+    fallback: NormalizedBox,
+) -> NormalizedBox:
+    """Compute 3-frame union with >=4% border tightening and >=0.25 min-area guard."""
+    if not detected_boxes:
+        return fallback
+
+    # Union across sampled frames avoids clipping dark foreground subjects.
+    u_x_min = min(b[0] for b in detected_boxes)
+    u_y_min = min(b[1] for b in detected_boxes)
+    u_x_max = max(b[2] for b in detected_boxes)
+    u_y_max = max(b[3] for b in detected_boxes)
+
+    # Only tighten edges when border >= 4% of frame span.
+    border_thresh = 0.04
+    if u_x_min < border_thresh:
+        u_x_min = 0.0
+    if (1.0 - u_x_max) < border_thresh:
+        u_x_max = 1.0
+    if u_y_min < border_thresh:
+        u_y_min = 0.0
+    if (1.0 - u_y_max) < border_thresh:
+        u_y_max = 1.0
+
+    # Guard against near-black frames collapsing the active area.
+    area = (u_x_max - u_x_min) * (u_y_max - u_y_min)
+    if area < 0.25 or u_x_max <= u_x_min or u_y_max <= u_y_min:
+        return fallback
+
+    return NormalizedBox(
+        x_min=round(u_x_min, 6),
+        y_min=round(u_y_min, 6),
+        x_max=round(u_x_max, 6),
+        y_max=round(u_y_max, 6),
+    )
+
+
+def _frame_active_box_numpy(
+    frame: np.ndarray[Any, Any],
+) -> tuple[float, float, float, float] | None:
+    """Detect active picture bbox on one decoded BGR frame using vectorized luma > 24."""
+    if frame.size == 0 or frame.ndim < 2:
+        return None
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    height, width = gray.shape[:2]
+    if width < 16 or height < 16:
+        return None
+
+    mask = gray > 24
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    if not bool(np.any(rows)) or not bool(np.any(cols)):
+        return None
+
+    y_indices = np.flatnonzero(rows)
+    x_indices = np.flatnonzero(cols)
+    y0, y1 = int(y_indices[0]), int(y_indices[-1]) + 1
+    x0, x1 = int(x_indices[0]), int(x_indices[-1]) + 1
+    if (x1 - x0) < 16 or (y1 - y0) < 16:
+        return None
+
+    x_min = max(0.0, min(1.0, x0 / float(width)))
+    y_min = max(0.0, min(1.0, y0 / float(height)))
+    x_max = max(0.0, min(1.0, x1 / float(width)))
+    y_max = max(0.0, min(1.0, y1 / float(height)))
+    if x_max <= x_min or y_max <= y_min:
+        return None
+    return (x_min, y_min, x_max, y_max)
+
+
+def _subdivide_long_shots(
+    intervals: list[tuple[int, int]],
+    max_shot_frames: int,
+) -> list[tuple[int, int, bool]]:
+    """Evenly split any shot longer than max_shot_frames into contiguous sub-shots."""
+    result: list[tuple[int, int, bool]] = []
+    safe_max = max(1, max_shot_frames)
+    for sf, ef in intervals:
+        span = ef - sf
+        if span <= safe_max:
+            result.append((sf, ef, False))
+            continue
+        k = math.ceil(span / safe_max)
+        base, rem = divmod(span, k)
+        cur = sf
+        for sub_idx in range(k):
+            length = base + (1 if sub_idx < rem else 0)
+            nxt = cur + length
+            result.append((cur, nxt, sub_idx > 0))
+            cur = nxt
+    return result
+
+
+def _sample_shots_single_pass(
+    input_path: Path,
+    profile: MediaProfile,
+    shot_specs: list[tuple[str, float, float]],
+    output_dir: Path | None,
+) -> list[NormalizedBox]:
+    """Extract per-shot active_rect and optional 320x180 midpoint JPEGs via one VideoCapture."""
+    fallback = profile.global_active_rect
+    if not shot_specs:
+        return []
+
+    cap = cv2.VideoCapture(str(input_path))
+    if not cap.isOpened():
+        logger.warning(
+            "OpenCV VideoCapture failed to open %s; falling back to global_active_rect.",
+            input_path.name,
+        )
+        return [fallback for _ in shot_specs]
+
+    shot_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in shot_specs]
+    written_midpoints: set[str] = set()
+    zip_handle: zipfile.ZipFile | None = None
+
+    try:
+        cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if cap_fps <= 0.0:
+            cap_fps = profile.target_fps
+        cap_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        max_ts = max(0.0, profile.duration_sec - 0.02)
+
+        requests: list[tuple[int, int, bool]] = []
+        for shot_idx, (_shot_id, start_time, end_time) in enumerate(shot_specs):
+            shot_dur = max(0.0, end_time - start_time)
+            for frac, is_mid in ((0.2, False), (0.5, True), (0.8, False)):
+                ts = max(0.0, min(start_time + frac * shot_dur, max_ts))
+                frame_idx = max(0, int(round(ts * cap_fps)))
+                if cap_frame_count > 0:
+                    frame_idx = min(frame_idx, cap_frame_count - 1)
+                requests.append((frame_idx, shot_idx, is_mid))
+
+        requests.sort(key=lambda item: (item[0], item[1]))
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            zip_handle = zipfile.ZipFile(
+                output_dir / "midpoints.zip",
+                mode="w",
+                compression=zipfile.ZIP_STORED,
+            )
+
+        cur_pos = -1
+        last_decoded_idx = -1
+        last_frame: np.ndarray[Any, Any] | None = None
+
+        for target_idx, shot_idx, is_mid in requests:
+            frame: np.ndarray[Any, Any] | None = None
+            if target_idx == last_decoded_idx and last_frame is not None:
+                frame = last_frame
+            else:
+                delta = target_idx - cur_pos
+                if 0 < delta <= 60:
+                    grabbed = True
+                    while cur_pos < target_idx:
+                        if not cap.grab():
+                            grabbed = False
+                            break
+                        cur_pos += 1
+                    if grabbed and cur_pos == target_idx:
+                        ok, retrieved = cap.retrieve()
+                        if ok and retrieved is not None:
+                            frame = retrieved
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_idx))
+                    ok, read_frame = cap.read()
+                    if ok and read_frame is not None:
+                        frame = read_frame
+                        cur_pos = target_idx
+                    else:
+                        cur_pos = -1
+
+                if frame is not None:
+                    last_decoded_idx = target_idx
+                    last_frame = frame
+
+            if frame is None:
+                continue
+
+            box = _frame_active_box_numpy(frame)
+            if box is not None:
+                shot_boxes[shot_idx].append(box)
+
+            if is_mid and zip_handle is not None:
+                shot_id = shot_specs[shot_idx][0]
+                if shot_id not in written_midpoints:
+                    thumb = cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA)
+                    enc_ok, encoded = cv2.imencode(
+                        ".jpg",
+                        thumb,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+                    )
+                    if enc_ok:
+                        zip_handle.writestr(f"{shot_id}.jpg", encoded.tobytes())
+                        written_midpoints.add(shot_id)
+    finally:
+        if zip_handle is not None:
+            zip_handle.close()
+        cap.release()
+
+    return [_union_and_guard_boxes(boxes, fallback=fallback) for boxes in shot_boxes]
+
+
+def build_analysis_proxy(
+    input_path: Path,
+    profile: MediaProfile,
+    proxy_path: Path,
+) -> Path:
+    """Build a compact 480p H.264/AAC analysis proxy for large (>1.8 GiB) or MKV sources."""
+    ffmpeg = _resolve_binary("ffmpeg")
+    proxy_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:V:0",
+        "-vf",
+        "scale=-2:480:flags=bilinear,setsar=1:1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "30",
+        "-maxrate",
+        "900k",
+        "-bufsize",
+        "1800k",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if profile.has_audio:
+        cmd.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k", "-ac", "1"])
+    else:
+        cmd.append("-an")
+    cmd.extend(["-sn", "-dn", "-movflags", "+faststart", str(proxy_path)])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg analysis proxy build failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    return proxy_path
+
+
 def detect_shots(
     input_path: Path,
     profile: MediaProfile,
     threshold: float = 3.0,
+    *,
+    max_shot_duration_sec: float = 60.0,
+    output_dir: Path | None = None,
 ) -> list[ShotSegment]:
     """Detect frame-exact shot boundaries using PySceneDetect on canonical CFR frames."""
     fps = profile.target_fps
     total_frames = profile.total_frames
     min_scene_frames = max(1, int(round(0.25 * fps)))
+    max_shot_frames = max(1, int(round(max_shot_duration_sec * fps)))
 
     cut_frames: list[int] = []
     try:
@@ -462,26 +725,38 @@ def detect_shots(
     if not merged:
         merged = [(0, total_frames)]
 
-    shots: list[ShotSegment] = []
-    for idx, (sf, ef) in enumerate(merged):
+    subdivided = _subdivide_long_shots(merged, max_shot_frames=max_shot_frames)
+
+    shot_specs: list[tuple[str, float, float]] = []
+    shot_meta: list[tuple[str, int, int, float, float, bool]] = []
+    for idx, (sf, ef, is_synthetic) in enumerate(subdivided):
+        shot_id = f"shot_{idx + 1:04d}"
         start_time = round(sf / fps, 6)
         end_time = round(ef / fps, 6)
         if end_time <= start_time:
             end_time = round(start_time + (1.0 / fps), 6)
-        shot_dur = end_time - start_time
-        sample_times = [
-            start_time + 0.2 * shot_dur,
-            start_time + 0.5 * shot_dur,
-            start_time + 0.8 * shot_dur,
-        ]
-        active_rect = detect_active_rect(input_path, profile, sample_times=sample_times)
+        shot_specs.append((shot_id, start_time, end_time))
+        shot_meta.append((shot_id, sf, ef, start_time, end_time, is_synthetic))
+
+    active_rects = _sample_shots_single_pass(
+        input_path,
+        profile,
+        shot_specs,
+        output_dir=output_dir,
+    )
+
+    shots: list[ShotSegment] = []
+    for (shot_id, sf, ef, start_time, end_time, is_synthetic), active_rect in zip(
+        shot_meta, active_rects, strict=True
+    ):
         shots.append(
             ShotSegment(
-                shot_id=f"shot_{idx + 1:04d}",
+                shot_id=shot_id,
                 start_frame=sf,
                 end_frame=ef,
                 start_time=start_time,
                 end_time=end_time,
+                is_synthetic_boundary=is_synthetic,
                 active_rect=active_rect,
             )
         )
@@ -494,12 +769,22 @@ def run_stage0(
     output_dir: Path | None = None,
     *,
     job_id: str = "local",
+    settings: Settings | None = None,
 ) -> MediaManifest:
     """Execute Stage 0 probe, active-picture detection, and shot segmentation."""
+    effective_settings = settings if settings is not None else Settings()
     profile = probe_media(input_path)
     global_rect = detect_active_rect(input_path, profile)
     profile = profile.model_copy(update={"global_active_rect": global_rect})
-    shots = detect_shots(input_path, profile)
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    shots = detect_shots(
+        input_path,
+        profile,
+        max_shot_duration_sec=effective_settings.max_shot_duration_sec,
+        output_dir=output_dir,
+    )
 
     manifest = MediaManifest(
         job_id=job_id,
@@ -508,7 +793,13 @@ def run_stage0(
     )
 
     if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
+        should_build_proxy = (
+            input_path.stat().st_size > effective_settings.analysis_proxy_threshold_bytes
+            or input_path.suffix.lower() == ".mkv"
+        )
+        if should_build_proxy:
+            build_analysis_proxy(input_path, profile, output_dir / "analysis_proxy.mp4")
+
         manifest_path = output_dir / "media_manifest.json"
         manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
