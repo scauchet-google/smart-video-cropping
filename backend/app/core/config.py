@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     local_storage_dir: str = "./.local_data"
     local_skip_ai: bool = False
     local_base_url: str = "http://127.0.0.1:8000"
+    static_dist_dir: str = ""
 
     # Vertex AI (1P Stack — Option B Native Video Understanding; min floor gemini-4-hydrogen)
     gemini_model: str = "gemini-helium"

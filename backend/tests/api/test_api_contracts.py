@@ -763,3 +763,69 @@ async def test_demo_pagination_retry_cancel_and_delete(harness: _AppHarness) -> 
     assert del_ok.status_code == 204
     after_del = await harness.client.get(f"/api/v1/jobs/{job_del_id}", headers=headers)
     assert after_del.status_code == 404
+
+
+@pytest.mark.api
+async def test_spa_static_serving_traversal_guard_and_api_404(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "static_dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><html><body>Studio SPA</body></html>")
+    (dist_dir / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+    (assets_dir / "app.js").write_text("console.log('smart-crop-studio');")
+    (tmp_path / "secret.txt").write_text("TOP_SECRET_OUTSIDE_DIST")
+
+    db_file = tmp_path / "spa_test.db"
+    settings = Settings(
+        environment="local",
+        auth_mode="dev_bypass",
+        database_url=f"sqlite+aiosqlite:///{db_file}",
+        static_dist_dir=str(dist_dir),
+    )
+    engine = create_engine_for_url(settings.database_url)
+    await init_db(engine)
+    app = create_app(
+        settings,
+        storage=InMemoryStorageService(),
+        orchestrator=InMemoryRecordingOrchestrator(),
+        session_factory=create_session_factory(engine),
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as client:
+            root_res = await client.get("/")
+            assert root_res.status_code == 200
+            assert "Studio SPA" in root_res.text
+
+            route_res = await client.get("/job/123")
+            assert route_res.status_code == 200
+            assert "Studio SPA" in route_res.text
+
+            asset_res = await client.get("/assets/app.js")
+            assert asset_res.status_code == 200
+            assert "smart-crop-studio" in asset_res.text
+
+            icon_res = await client.get("/favicon.svg")
+            assert icon_res.status_code == 200
+            assert "<svg" in icon_res.text
+
+            for traversal in ("/..%2Fsecret.txt", "/%2e%2e/secret.txt"):
+                trav_res = await client.get(traversal)
+                assert trav_res.status_code == 404
+                assert "TOP_SECRET" not in trav_res.text
+
+            api_404 = await client.get("/api/v1/unknown")
+            assert api_404.status_code == 404
+            assert api_404.json() == {"detail": "Not Found"}
+
+            api_root_404 = await client.get("/api")
+            assert api_root_404.status_code == 404
+            assert api_root_404.json() == {"detail": "Not Found"}
+
+            health_res = await client.get("/healthz")
+            assert health_res.status_code == 200
+            assert health_res.json() == {"status": "ok"}
+    finally:
+        await engine.dispose()
