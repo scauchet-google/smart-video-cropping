@@ -106,6 +106,10 @@ def test_video_director_schema_requires_all_critical_fields() -> None:
     ):
         assert field_name in required, f"Missing required schema field: {field_name}"
 
+    kf_def = schema["$defs"]["VideoKeyframeOutput"]
+    assert "frame_index" in kf_def["required"]
+    assert "time_sec" not in kf_def["properties"]
+
 
 @pytest.mark.unit
 def test_video_director_gcs_payload_coords_and_stage3_compatibility(
@@ -125,14 +129,14 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
                 secondary_label="",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=0.5,
+                        frame_index=0,
                         primary_box=VideoBox1000(y_min=100, x_min=200, y_max=700, x_max=450),
                         eye_x=325,
                         eye_y=240,
                         gaze_dir_x=0.4,
                     ),
                     VideoKeyframeOutput(
-                        time_sec=2.5,
+                        frame_index=2,
                         primary_box=VideoBox1000(y_min=110, x_min=240, y_max=710, x_max=490),
                         eye_x=365,
                         eye_y=250,
@@ -152,12 +156,12 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
                 secondary_label="right speaker",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=3.5,
+                        frame_index=3,
                         primary_box=VideoBox1000(y_min=150, x_min=100, y_max=650, x_max=360),
                         secondary_box=VideoBox1000(y_min=150, x_min=640, y_max=650, x_max=900),
                     ),
                     VideoKeyframeOutput(
-                        time_sec=5.5,
+                        frame_index=5,
                         primary_box=VideoBox1000(y_min=150, x_min=110, y_max=650, x_max=370),
                         secondary_box=VideoBox1000(y_min=150, x_min=630, y_max=650, x_max=890),
                     ),
@@ -175,13 +179,13 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
                 secondary_label="guest",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=6.1,
+                        frame_index=6,
                         primary_box=VideoBox1000(y_min=140, x_min=120, y_max=620, x_max=350),
                         secondary_box=VideoBox1000(y_min=140, x_min=650, y_max=620, x_max=880),
                         active_speaker_slot="primary",
                     ),
                     VideoKeyframeOutput(
-                        time_sec=7.8,
+                        frame_index=7,
                         primary_box=VideoBox1000(y_min=140, x_min=120, y_max=620, x_max=350),
                         secondary_box=VideoBox1000(y_min=140, x_min=650, y_max=620, x_max=880),
                         active_speaker_slot="secondary",
@@ -256,6 +260,9 @@ def test_video_director_gcs_payload_coords_and_stage3_compatibility(
 
     prompt_payload = json.loads(call["contents"][-1])
     assert prompt_payload["video_start_offset_sec"] == 0
+    assert prompt_payload["sample_fps"] == 1.0
+    assert prompt_payload["sampled_frame_count"] == 12
+    assert prompt_payload["shots"][0]["sampled_frame_indices"] == [0, 1, 2]
     assert prompt_payload["shots"][1]["clip_start_sec"] == 3.0
 
     by_shot = {seg.shot_id: seg for seg in plan.segments}
@@ -340,7 +347,7 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
                 secondary_label="",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=1.5,
+                        frame_index=4,
                         primary_box=VideoBox1000(y_min=150, x_min=350, y_max=850, x_max=650),
                     )
                 ],
@@ -362,7 +369,7 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
                 secondary_label="",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=0.8,
+                        frame_index=2,
                         primary_box=VideoBox1000(y_min=200, x_min=400, y_max=800, x_max=620),
                     )
                 ],
@@ -394,8 +401,8 @@ def test_video_director_adaptive_fps_clip_relative_mapping_and_retry(
     assert vpart.video_metadata.start_offset == "28s"
     assert vpart.video_metadata.end_offset == "30s"
     assert len(reg.tracks) == 2
-    assert reg.tracks[0].frames[0].time_sec == pytest.approx(28.8, abs=0.05)
-    assert reg.tracks[1].frames[0].time_sec == pytest.approx(29.5, abs=0.05)
+    assert reg.tracks[0].frames[0].time_sec == pytest.approx(28.0 + 2.5 / 3.0, abs=0.01)
+    assert reg.tracks[1].frames[0].time_sec == pytest.approx(29.5, abs=0.01)
     assert all(seg.framing_mode == FramingMode.TRACK_SUBJECT for seg in plan.segments)
     assert all(not seg.needs_review for seg in plan.segments)
 
@@ -496,7 +503,7 @@ def test_video_director_forbids_deprecated_params_and_manual_crop(
                 secondary_label="right",
                 keyframes=[
                     VideoKeyframeOutput(
-                        time_sec=4.0,
+                        frame_index=4,
                         primary_box=VideoBox1000(y_min=100, x_min=400, y_max=600, x_max=550),
                         secondary_box=VideoBox1000(y_min=100, x_min=430, y_max=600, x_max=580),
                     )

@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     analysis_proxy_threshold_bytes: int = 1_800 * 1024 * 1024
     transcript_prepass_min_duration_sec: int = 300
     enable_content_layers: bool = True
+    enable_fast_track_refinement: bool = True
+    fast_track_motion_threshold: float = 5.0
 
     @field_validator("allowed_origins")
     @classmethod

@@ -54,6 +54,7 @@ from app.models.contracts import (
     TrackRegistry,
     WideFallback,
 )
+from worker.stages.stage2_fast_track import refine_fast_tracks
 
 logger = logging.getLogger(__name__)
 
@@ -106,9 +107,9 @@ class VideoBox1000(StrictModel):
 
 
 class VideoKeyframeOutput(StrictModel):
-    """Single timestamped spatial keyframe returned by the Video Director."""
+    """Single sampled-frame spatial keyframe returned by the Video Director."""
 
-    time_sec: float = Field(ge=0.0)
+    frame_index: int = Field(ge=0)
     primary_box: VideoBox1000
     eye_x: int | None = Field(default=None, ge=0, le=1000)
     eye_y: int | None = Field(default=None, ge=0, le=1000)
@@ -176,8 +177,9 @@ Return ONLY valid JSON conforming to VideoDirectorChapterOutput.
 Choose the single best FramingMode for every shot_id:
 - TRACK_SUBJECT:
   Use when one primary person, face, animal, vehicle, or action focal point leads the shot.
-  YOU MUST populate `keyframes` with at least 1 keyframe (2+ keyframes spaced ~0.5-1.0s apart
-  for shots >= 1.5s). NEVER return empty `keyframes` for TRACK_SUBJECT.
+  YOU MUST populate `keyframes` with at least 1 keyframe using exact integer `frame_index` values
+  from that shot's `sampled_frame_indices` list (cover the full shot; never invent timestamps or
+  interpolate indices). NEVER return empty `keyframes` for TRACK_SUBJECT.
   Draw a tight, accurate `primary_box` around the subject's head+shoulders or focal object.
   Always provide `eye_x` and `eye_y` when a human face is visible, plus `gaze_dir_x` (-1.0 left,
   +1.0 right). Set `secondary_label` to "".
@@ -217,8 +219,9 @@ Choose the single best FramingMode for every shot_id:
 ===============================================================================
 - ALL bounding boxes use integer [0..1000] coordinates ordered [y_min, x_min, y_max, x_max],
   where (0, 0) is top-left and (1000, 1000) is bottom-right.
-- Use CLIP-RELATIVE timestamps `time_sec` strictly inside each shot's
-  `[clip_start_sec, clip_end_sec]` window.
+- The video clip has `sampled_frame_count` frames sampled at `sample_fps`, indexed 0 .. N-1.
+  Set every keyframe's `frame_index` to an exact integer from that shot's `sampled_frame_indices`
+  list; NEVER invent floating-point timestamps or shift indices between frames.
 - NEVER slice human faces! Place `primary_box` tightly around the person's head and upper torso
   and ALWAYS set `eye_x`, `eye_y` when visible so headroom keeps eyes near the upper third.
 - For title cards, end-cards, URLs, and full-width text overlays (e.g. brand logo + URL),
@@ -236,8 +239,9 @@ Choose the single best FramingMode for every shot_id:
 - SPEAKER_INTERVIEW: Listen closely to the audio track; favor TRACK_SUBJECT on the active
   speaker, SPEAKER_CUT for alternating wide shots, SPLIT_SCREEN_2UP for simultaneous two-shots,
   and FIT_WIDTH_BLUR_PAD for full-width slides or end-cards.
-- SPORTS_ACTION: Track the ball or active play with RESPONSIVE smoothing and frequent keyframes
-  (every ~0.4-0.6s). Use FIT_WIDTH_BLUR_PAD only for full-width scoreboards/graphics.
+- SPORTS_ACTION: Track the ball or active play with RESPONSIVE smoothing and emit a keyframe for
+  every integer `frame_index` in the shot's `sampled_frame_indices` list. Use FIT_WIDTH_BLUR_PAD
+  only for full-width scoreboards/graphics.
 - SCREEN_DEMO: Default to FIT_WIDTH_BLUR_PAD for slides, terminals, and full-screen UI. Use
   TRACK_SUBJECT only when a narrow UI panel or presenter fills <= 45% of width cleanly.
 """
@@ -613,6 +617,26 @@ def _render_chapter_anchor_grid_jpeg(
 # ---------------------------------------------------------------------------
 
 
+def _shot_sampled_frame_indices(
+    shot: ShotSegment,
+    video_start_offset: int,
+    sample_fps: float,
+    sampled_frame_count: int,
+) -> list[int]:
+    """Return sampled frame indices whose bin midpoint (k + 0.5) / fps falls inside the shot."""
+    safe_fps = max(1e-3, sample_fps)
+    indices: list[int] = []
+    for k in range(sampled_frame_count):
+        t_mid = video_start_offset + (k + 0.5) / safe_fps
+        if (shot.start_time - 1e-6) <= t_mid <= (shot.end_time + 1e-6):
+            indices.append(k)
+    if indices:
+        return indices
+    shot_mid = 0.5 * (shot.start_time + shot.end_time)
+    nearest = int(round((shot_mid - video_start_offset) * safe_fps - 0.5))
+    return [max(0, min(sampled_frame_count - 1, nearest))]
+
+
 def _build_chapter_prompt(
     chapter_index: int,
     chapter_shots: list[ShotSegment],
@@ -621,8 +645,12 @@ def _build_chapter_prompt(
     target_aspect: TargetAspect,
     video_start_offset: int,
     video_end_offset: int,
+    sample_fps: float,
     has_anchor_grid: bool,
 ) -> str:
+    sampled_frame_count = max(
+        1, int(round(max(1, video_end_offset - video_start_offset) * sample_fps))
+    )
     shot_rows = [
         {
             "shot_id": s.shot_id,
@@ -631,6 +659,9 @@ def _build_chapter_prompt(
             "abs_start_time": round(s.start_time, 3),
             "abs_end_time": round(s.end_time, 3),
             "duration_sec": round(s.duration_sec, 3),
+            "sampled_frame_indices": _shot_sampled_frame_indices(
+                s, video_start_offset, sample_fps, sampled_frame_count
+            ),
             "active_rect": {
                 "x_min": round(s.active_rect.x_min, 4),
                 "y_min": round(s.active_rect.y_min, 4),
@@ -644,8 +675,10 @@ def _build_chapter_prompt(
         "chapter_index": chapter_index,
         "video_start_offset_sec": video_start_offset,
         "video_end_offset_sec": video_end_offset,
+        "sample_fps": sample_fps,
+        "sampled_frame_count": sampled_frame_count,
         "anchor_grid_attached": has_anchor_grid,
-        "timestamp_mode": "clip_relative_seconds_starting_at_0",
+        "timestamp_mode": "sampled_frame_index_0_to_N_minus_1",
         "content_preset": preset.value,
         "target_aspect": target_aspect.value,
         "source_resolution": f"{manifest.media.display_width}x{manifest.media.display_height}",
@@ -949,31 +982,18 @@ def _normalize_keyframe_times(
     keyframes: list[VideoKeyframeOutput],
     shot: ShotSegment,
     video_start_offset: int,
+    sample_fps: float,
 ) -> list[tuple[float, VideoKeyframeOutput]]:
-    """Map clip-relative (or already-absolute) keyframe times into [shot.start_time, end_time]."""
+    """Map sampled frame_index to bin-midpoint absolute time clamped to [start_time, end_time]."""
     if not keyframes:
         return []
 
-    raw_ts = [kf.time_sec for kf in keyframes]
-    min_t = min(raw_ts)
-    max_t = max(raw_ts)
-    clip_start = max(0.0, shot.start_time - video_start_offset)
-    clip_end = max(clip_start, shot.end_time - video_start_offset)
-
-    if video_start_offset > 0:
-        in_clip = sum(1 for t in raw_ts if (clip_start - 0.6) <= t <= (clip_end + 0.6))
-        in_abs = sum(1 for t in raw_ts if (shot.start_time - 0.6) <= t <= (shot.end_time + 0.6))
-        offset = float(video_start_offset) if in_clip >= in_abs else 0.0
-    elif (
-        shot.start_time > 1.0 and max_t <= shot.duration_sec + 0.5 and min_t < shot.start_time - 0.5
-    ):
-        offset = shot.start_time
-    else:
-        offset = 0.0
-
+    safe_fps = max(1e-3, sample_fps)
     normalized: list[tuple[float, VideoKeyframeOutput]] = []
     for kf in keyframes:
-        t_abs = max(shot.start_time, min(shot.end_time, kf.time_sec + offset))
+        # Vertex AI VideoMetadata(fps=f) samples at bin midpoints (k + 0.5) / f (ffmpeg round=near).
+        t_raw = video_start_offset + (kf.frame_index + 0.5) / safe_fps
+        t_abs = max(shot.start_time, min(shot.end_time, t_raw))
         normalized.append((t_abs, kf))
     normalized.sort(key=lambda item: item[0])
     return normalized
@@ -981,45 +1001,47 @@ def _normalize_keyframe_times(
 
 def _merge_virtual_shot_outputs(
     parent_shot: ShotSegment,
-    window_results: list[tuple[ShotSegment, VideoShotDirectorOutput | None, int]],
-) -> VideoShotDirectorOutput | None:
-    """Merge <=60s virtual window outputs back into one VideoShotDirectorOutput with abs times."""
+    window_results: list[tuple[ShotSegment, VideoShotDirectorOutput | None, int, float]],
+) -> tuple[VideoShotDirectorOutput | None, list[tuple[float, VideoKeyframeOutput]]]:
+    """Merge <=60s virtual window outputs back into one shot output with exact absolute times."""
     valid_entries = [
-        (w_shot, w_out, v_start) for w_shot, w_out, v_start in window_results if w_out is not None
+        (w_shot, w_out, v_start, s_fps)
+        for w_shot, w_out, v_start, s_fps in window_results
+        if w_out is not None
     ]
     if not valid_entries:
-        return None
+        return None, []
 
-    mode_counts = Counter(w_out.framing_mode for _, w_out, _ in valid_entries)
+    mode_counts = Counter(w_out.framing_mode for _, w_out, _, _ in valid_entries)
     dominant_mode = mode_counts.most_common(1)[0][0]
-    smooth_counts = Counter(w_out.smoothing_preset for _, w_out, _ in valid_entries)
+    smooth_counts = Counter(w_out.smoothing_preset for _, w_out, _, _ in valid_entries)
     dominant_smooth = smooth_counts.most_common(1)[0][0]
 
-    merged_kfs: list[VideoKeyframeOutput] = []
+    merged_timed: list[tuple[float, VideoKeyframeOutput]] = []
     merged_text: list[VideoBox1000] = []
-    for w_shot, w_out, v_start in valid_entries:
-        for t_abs, kf in _normalize_keyframe_times(w_out.keyframes, w_shot, v_start):
-            merged_kfs.append(kf.model_copy(update={"time_sec": round(t_abs, 4)}))
+    for w_shot, w_out, v_start, s_fps in valid_entries:
+        merged_timed.extend(_normalize_keyframe_times(w_out.keyframes, w_shot, v_start, s_fps))
         merged_text.extend(w_out.text_safe_zones)
-    merged_kfs.sort(key=lambda item: item.time_sec)
+    merged_timed.sort(key=lambda item: item[0])
 
     first_out = valid_entries[0][1]
-    avg_conf = sum(w_out.confidence for _, w_out, _ in valid_entries) / len(valid_entries)
-    any_review = any(w_out.needs_review for _, w_out, _ in valid_entries) or (
+    avg_conf = sum(w_out.confidence for _, w_out, _, _ in valid_entries) / len(valid_entries)
+    any_review = any(w_out.needs_review for _, w_out, _, _ in valid_entries) or (
         len(valid_entries) < len(window_results)
     )
-    return VideoShotDirectorOutput(
+    merged_out = VideoShotDirectorOutput(
         shot_id=parent_shot.shot_id,
         framing_mode=dominant_mode,
         smoothing_preset=dominant_smooth,
         subject_label=first_out.subject_label,
         secondary_label=first_out.secondary_label,
-        keyframes=merged_kfs,
+        keyframes=[kf for _, kf in merged_timed],
         text_safe_zones=merged_text,
         confidence=round(_clamp01(avg_conf), 4),
         needs_review=any_review,
         rationale=first_out.rationale[:240],
     )
+    return merged_out, merged_timed
 
 
 # ---------------------------------------------------------------------------
@@ -1065,10 +1087,12 @@ def _materialize_shot(
     manifest: MediaManifest,
     *,
     video_start_offset: int,
+    sample_fps: float,
     preset: ContentPreset,
     default_smoothing: SmoothingPreset,
     next_track_id: int,
     seg_index: int,
+    precomputed_keyframes: list[tuple[float, VideoKeyframeOutput]] | None = None,
 ) -> tuple[ShotSegment, list[Track], ShotDecision, int]:
     """Convert one Gemini VideoShotDirectorOutput into TrackRegistry tracks and a ShotDecision."""
     if llm_shot is None:
@@ -1123,7 +1147,11 @@ def _materialize_shot(
         return shot.model_copy(update={"track_ids": []}), [], decision, next_track_id
 
     fps = manifest.media.target_fps
-    norm_kfs = _normalize_keyframe_times(llm_shot.keyframes, shot, video_start_offset)
+    norm_kfs = (
+        precomputed_keyframes
+        if precomputed_keyframes is not None
+        else _normalize_keyframe_times(llm_shot.keyframes, shot, video_start_offset, sample_fps)
+    )
 
     primary_frames: list[TrackFrame] = []
     secondary_frames: list[TrackFrame] = []
@@ -1312,6 +1340,7 @@ def run_gemini_video_director_with_metrics(
     genai_client: object | None = None,
     midpoints_zip_path: Path | None = None,
     checkpoint_dir: Path | None = None,
+    resolve_tracking_video: Callable[[], Path | None] | None = None,
     on_chapter_done: Callable[[ChapterProgressEvent], None] | None = None,
     on_checkpoint_written: Callable[[int, Path], None] | None = None,
 ) -> tuple[TrackRegistry, FramingPlan, CostMetrics]:
@@ -1488,6 +1517,7 @@ def run_gemini_video_director_with_metrics(
             target_aspect=target_aspect,
             video_start_offset=v_start,
             video_end_offset=v_end,
+            sample_fps=ch_fps,
             has_anchor_grid=anchor_jpeg is not None,
         )
         chapter_client: Any = (
@@ -1619,22 +1649,24 @@ def run_gemini_video_director_with_metrics(
 
     for orig_shot in original_shots:
         win_ids = parent_to_windows.get(orig_shot.shot_id)
+        precomputed_kfs: list[tuple[float, VideoKeyframeOutput]] | None = None
         if win_ids:
             win_entries = [
                 (
                     per_analysis_shot[wid][0],
                     per_analysis_shot[wid][1],
                     per_analysis_shot[wid][2],
+                    per_analysis_shot[wid][3],
                 )
                 for wid in win_ids
             ]
-            merged_out = _merge_virtual_shot_outputs(orig_shot, win_entries)
+            merged_out, precomputed_kfs = _merge_virtual_shot_outputs(orig_shot, win_entries)
             sample_fps = per_analysis_shot[win_ids[0]][3]
             err_reason = next(
                 (per_analysis_shot[wid][4] for wid in win_ids if per_analysis_shot[wid][4]),
                 None,
             )
-            v_start_for_mat = 0  # Merged keyframes already carry absolute timestamps.
+            v_start_for_mat = 0
             llm_out = merged_out
         else:
             _, llm_out, v_start_for_mat, sample_fps, err_reason = per_analysis_shot[
@@ -1661,10 +1693,12 @@ def run_gemini_video_director_with_metrics(
             llm_shot=llm_out,
             manifest=manifest,
             video_start_offset=v_start_for_mat,
+            sample_fps=sample_fps,
             preset=preset,
             default_smoothing=smoothing,
             next_track_id=next_track_id,
             seg_index=len(all_segments) + 1,
+            precomputed_keyframes=precomputed_kfs,
         )
         updated_shots.append(upd_shot.model_copy(update={"sample_fps": sample_fps}))
         all_tracks.extend(shot_tracks)
@@ -1677,6 +1711,41 @@ def run_gemini_video_director_with_metrics(
         tracks=all_tracks,
         transcript_segments=[],
     )
+
+    if settings.enable_fast_track_refinement and all_tracks:
+
+        def _default_resolve_video() -> Path | None:
+            if resolve_tracking_video is not None:
+                resolved = resolve_tracking_video()
+                if resolved is not None and resolved.is_file():
+                    return resolved
+            return input_path if (input_path is not None and input_path.is_file()) else None
+
+        def _make_refine_client() -> Any:
+            return (
+                genai_client
+                if genai_client is not None
+                else genai.Client(
+                    vertexai=True,
+                    project=settings.gcp_project,
+                    location=settings.vertex_location,
+                    http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
+                )
+            )
+
+        registry, ref_p, ref_c, ref_o = refine_fast_tracks(
+            manifest,
+            registry,
+            all_segments,
+            settings,
+            preset=preset,
+            target_aspect=target_aspect,
+            resolve_tracking_video=_default_resolve_video,
+            client_factory=_make_refine_client,
+        )
+        total_prompt += ref_p
+        total_cached += ref_c
+        total_output += ref_o
     plan = FramingPlan(
         job_id=manifest.job_id,
         edl_version=1,
@@ -1711,6 +1780,7 @@ def run_gemini_video_director(
     genai_client: object | None = None,
     midpoints_zip_path: Path | None = None,
     checkpoint_dir: Path | None = None,
+    resolve_tracking_video: Callable[[], Path | None] | None = None,
     on_chapter_done: Callable[[ChapterProgressEvent], None] | None = None,
     on_checkpoint_written: Callable[[int, Path], None] | None = None,
 ) -> tuple[TrackRegistry, FramingPlan]:
@@ -1728,6 +1798,7 @@ def run_gemini_video_director(
         genai_client=genai_client,
         midpoints_zip_path=midpoints_zip_path,
         checkpoint_dir=checkpoint_dir,
+        resolve_tracking_video=resolve_tracking_video,
         on_chapter_done=on_chapter_done,
         on_checkpoint_written=on_checkpoint_written,
     )
