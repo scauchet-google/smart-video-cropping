@@ -211,6 +211,14 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     );
 
     expect(await screen.findByText("For Bigger Fun")).toBeInTheDocument();
+    expect(document.title).toBe("Projects · Reframe Studio");
+    expect(screen.getByRole("region", { name: "Studio overview" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Reframe Studio" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Projects" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Try sample clip" })).toHaveAttribute(
+      "href",
+      "/new?samples=1",
+    );
     expect(screen.getByText("Review")).toBeInTheDocument();
     expect(screen.queryByText("Resume Audit")).not.toBeInTheDocument();
     expect(screen.getByText("Version 1")).toBeInTheDocument();
@@ -224,6 +232,103 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
       expect(screen.queryByText("For Bigger Fun")).not.toBeInTheDocument();
     });
     expect(screen.getByText("No reframing projects yet")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Search projects")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Upload video" })).not.toBeInTheDocument();
+  });
+
+  it("prioritizes Sample clips on /new?samples=1 and renders stopped failed state + 404 wording", async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/readyz")) return jsonResp({ status: "ready", db: "ok" });
+      if (url.endsWith("/api/v1/demos")) {
+        return jsonResp({
+          demos: [
+            {
+              demo_id: "for_bigger_fun",
+              title: "For Bigger Fun",
+              archetype: "Broadcast",
+              duration_sec: 60,
+              est_seconds: 90,
+            },
+          ],
+        });
+      }
+      return jsonResp({ detail: "Not found" }, 404);
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/new?samples=1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const samplesBtn = await screen.findByRole("button", { name: /Sample clips/i });
+    expect(document.title).toBe("New Reframe · Reframe Studio");
+    expect(samplesBtn).toHaveFocus();
+    const samplesRegion = screen.getByRole("region", { name: "Sample clips" });
+    const dropzoneText = screen.getByText(/Drop a 16:9 video/i);
+    expect(
+      samplesRegion.compareDocumentPosition(dropzoneText) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    unmount();
+
+    const failedJob: JobDetail = {
+      job_id: "job-failed-1",
+      title: "Product walkthrough",
+      status: "FAILED",
+      content_preset: "SCREEN_DEMO",
+      smoothing_preset: "LOCKED",
+      wide_fallback: "FIT_WIDTH_BLUR_PAD",
+      target_aspect: "9:16",
+      billing_tier: "INTERACTIVE",
+      progress_pct: 45,
+      checkpoint_stage: "STAGE0_DONE",
+      active_edl_version: 0,
+      thumbnail_url: null,
+      latest_render_run: null,
+      last_good_render_run: null,
+      cost_metrics: {
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        output_tokens: 0,
+        compute_vcpu_sec: 0,
+        estimated_usd: 0,
+      },
+      error: { code: "LOCAL_ANALYSIS_FAILED", message: "503 UNAVAILABLE", stage: "STAGE0_DONE" },
+      created_at: NOW_ISO,
+      updated_at: NOW_ISO,
+    };
+
+    const { unmount: unmountFailed } = render(
+      <AnalysisProgressPanel
+        job={failedJob}
+        events={[]}
+        connectionState="open"
+        isCancelling={false}
+        isRetrying={false}
+        onCancel={async () => {}}
+        onRetry={async () => {}}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { level: 2, name: "Analysis stopped" })).toBeInTheDocument();
+    expect(screen.queryByText("Preparing your video")).not.toBeInTheDocument();
+    expect(screen.getByText("Ready to review")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Job progress" })).toHaveStyle({
+      "--progress-bar-fill": "var(--color-status-error)",
+    });
+    unmountFailed();
+
+    render(
+      <MemoryRouter initialEntries={["/does-not-exist"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    expect(document.title).toBe("Page not found · Reframe Studio");
+    expect(
+      screen.getByText("This page does not exist, or the project link is wrong."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Back to projects" })).toBeInTheDocument();
   });
 
   it("hides non-functional setup options and always sends INTERACTIVE + FIT_WIDTH_BLUR_PAD for sample, upload, and duplicated Archive jobs (Item 5 & 14)", async () => {

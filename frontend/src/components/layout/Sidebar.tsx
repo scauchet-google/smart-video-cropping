@@ -2,6 +2,7 @@ import { FolderKanban, Menu, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { checkHealth, type HealthCheckResult } from "@/api/client";
+import { BrandLogo } from "@/components/common/BrandLogo";
 import { cn } from "@/lib/utils";
 
 interface SidebarProps {
@@ -140,9 +141,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
           to="/"
           className="flex items-center gap-2 text-sm font-semibold tracking-tight text-fg"
         >
-          <span className="flex h-7 items-center justify-center rounded-[var(--radius-sm)] bg-accent px-1.5 font-mono text-xs font-semibold text-accent-fg">
-            9:16
-          </span>
+          <BrandLogo className="h-7 w-7 shrink-0" />
           <span>Reframe Studio</span>
         </Link>
 
@@ -188,6 +187,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
 
       {/* Desktop persistent sidebar rail */}
       <aside
+        aria-label="Primary sidebar"
         className={cn(
           "hidden shrink-0 flex-col border-r border-border bg-surface md:flex",
           compact ? "w-14" : "w-56",
@@ -195,18 +195,17 @@ export function Sidebar({ compact = false }: SidebarProps) {
       >
         <div
           className={cn(
-            "flex h-12 shrink-0 items-center border-b border-border",
-            compact ? "justify-center px-1.5" : "px-4",
+            "flex shrink-0 items-center border-b border-border",
+            compact ? "h-11 justify-center px-1.5" : "h-12 px-4",
           )}
         >
           <Link
             to="/"
             title="Reframe Studio"
+            aria-label={compact ? "Reframe Studio" : undefined}
             className="flex items-center gap-2.5 text-sm font-semibold tracking-tight text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
-            <span className="flex h-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-accent px-1.5 font-mono text-xs font-semibold text-accent-fg">
-              9:16
-            </span>
+            <BrandLogo className="h-7 w-7 shrink-0" />
             {!compact && <span className="truncate">Reframe Studio</span>}
           </Link>
         </div>

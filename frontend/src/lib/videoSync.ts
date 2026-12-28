@@ -494,7 +494,7 @@ export function drawSourceOverlay(
     if (segment.framing_mode === "FIT_WIDTH_BLUR_PAD") {
       const boxPx = normalizedBoxToCanvas(activeRect, rect);
       ctx.save();
-      ctx.strokeStyle = "#f0bf00";
+      ctx.strokeStyle = "#5e6ad2";
       ctx.lineWidth = 2;
       ctx.setLineDash([6, 4]);
       ctx.strokeRect(boxPx.x, boxPx.y, boxPx.w, boxPx.h);
@@ -527,13 +527,13 @@ export function drawSourceOverlay(
       ctx.rect(cropPx.x, cropPx.y, cropPx.w, cropPx.h);
       ctx.fill("evenodd");
 
-      ctx.strokeStyle = isDraggingManual ? "#83dcdc" : "#5e6ad2";
+      ctx.strokeStyle = isDraggingManual ? "#f7f8f8" : "#5e6ad2";
       ctx.lineWidth = 2;
       ctx.strokeRect(cropPx.x, cropPx.y, cropPx.w, cropPx.h);
 
       if (segment.framing_mode === "MANUAL_CROP") {
         const handleSize = 8;
-        ctx.fillStyle = "#83dcdc";
+        ctx.fillStyle = "#f7f8f8";
         const corners = [
           [cropPx.x, cropPx.y],
           [cropPx.x + cropPx.w, cropPx.y],

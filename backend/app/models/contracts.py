@@ -637,6 +637,7 @@ class JobDetail(StrictModel):
     progress_pct: int = Field(ge=0, le=100)
     checkpoint_stage: str | None = None
     active_edl_version: int = Field(ge=0)
+    thumbnail_url: str | None = None
     latest_render_run: RenderRunSummary | None = None
     last_good_render_run: RenderRunSummary | None = None
     cost_metrics: CostMetrics = Field(default_factory=CostMetrics)

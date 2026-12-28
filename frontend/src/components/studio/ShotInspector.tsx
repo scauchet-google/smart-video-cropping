@@ -12,7 +12,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { solveEdlShot } from "@/api/client";
 import {
   type FramingMode,
@@ -980,6 +980,11 @@ export function ShotInspector({
                       max={1}
                       step={0.05}
                       value={segment.blur_intensity}
+                      style={
+                        {
+                          "--range-pct": `${Math.max(0, Math.min(100, segment.blur_intensity * 100))}%`,
+                        } as CSSProperties
+                      }
                       onPointerDown={() => {
                         pointerSliderRef.current = "blur";
                         onBeginGesture();
@@ -1034,6 +1039,11 @@ export function ShotInspector({
                         max={2.5}
                         step={0.05}
                         value={activeManualZoom}
+                        style={
+                          {
+                            "--range-pct": `${Math.max(0, Math.min(100, ((activeManualZoom - 1) / 1.5) * 100))}%`,
+                          } as CSSProperties
+                        }
                         onPointerDown={() => {
                           pointerSliderRef.current = "zoom";
                           onBeginGesture();

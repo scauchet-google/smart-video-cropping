@@ -11,6 +11,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import type { CSSProperties } from "react";
 import { cn } from "@/lib/utils";
 import { formatTimecode } from "@/lib/videoSync";
 
@@ -62,6 +63,10 @@ export function TransportBar({
   onToggleTracks,
 }: TransportBarProps) {
   const safeDuration = duration > 0 ? duration : 1;
+  const clampedTime = Math.min(currentTime, safeDuration);
+  const scrubPct = Math.max(0, Math.min(100, (clampedTime / safeDuration) * 100));
+  const effectiveVolume = !hasAudio || muted ? 0 : volume;
+  const volumePct = Math.max(0, Math.min(100, effectiveVolume * 100));
   const displayRates: number[] = PLAYBACK_RATES.includes(
     playbackRate as (typeof PLAYBACK_RATES)[number],
   )
@@ -133,11 +138,12 @@ export function TransportBar({
           min={0}
           max={safeDuration}
           step={0.01}
-          value={Math.min(currentTime, safeDuration)}
+          value={clampedTime}
           aria-label="Video timeline position"
           aria-valuetext={`${formatTimecode(currentTime)} of ${formatTimecode(duration)}`}
           onChange={(e) => onSeek(Number.parseFloat(e.target.value))}
-          className="flex-1 h-2"
+          style={{ "--range-pct": `${scrubPct}%` } as CSSProperties}
+          className="flex-1"
         />
         <span className="font-mono text-xs tabular-nums text-fg-muted shrink-0">
           {formatTimecode(duration)}
@@ -203,10 +209,11 @@ export function TransportBar({
           max={1}
           step={0.05}
           disabled={!hasAudio}
-          value={!hasAudio || muted ? 0 : volume}
+          value={effectiveVolume}
           aria-label="Audio volume"
           onChange={(e) => onVolumeChange(Number.parseFloat(e.target.value))}
-          className="w-14 h-2 disabled:opacity-40"
+          style={{ "--range-pct": `${volumePct}%` } as CSSProperties}
+          className="w-14 disabled:opacity-40"
         />
       </div>
 

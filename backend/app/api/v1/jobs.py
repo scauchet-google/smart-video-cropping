@@ -142,6 +142,7 @@ def _to_job_detail(
         progress_pct=row.progress_pct,
         checkpoint_stage=row.checkpoint_stage,
         active_edl_version=row.active_edl_version,
+        thumbnail_url=f"/api/v1/jobs/{row.id}/thumbnail" if row.media_manifest_gcs else None,
         latest_render_run=_to_render_run_summary(latest_run),
         last_good_render_run=_to_render_run_summary(last_good_run),
         cost_metrics=cost_metrics,
