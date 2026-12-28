@@ -98,6 +98,7 @@ async def test_iap_auth_rejects_missing_alg_none_wrong_alg_expired_and_accepts_v
         ) as client:
             # 1. Missing IAP header -> 401
             assert (await client.get("/api/v1/demos")).status_code == 401
+            assert (await client.get("/api/v1/demos/for_bigger_fun/thumbnail")).status_code == 401
             assert (await client.get("/api/v1/jobs")).status_code == 401
 
             # 2. alg: none -> 401
@@ -438,6 +439,22 @@ async def test_cross_tenant_isolation_returns_404_on_every_job_route(tmp_path: P
                 client.get(f"/api/v1/jobs/{job_id}/thumbnail", headers=headers_b),
                 client.post(f"/api/v1/jobs/{job_id}/upload-complete", headers=headers_b, json={}),
                 client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers_b),
+                client.post(
+                    f"/api/v1/jobs/{job_id}/edl/solve",
+                    headers=headers_b,
+                    json={
+                        "target_aspect": "9:16",
+                        "segment": {
+                            "segment_id": "seg_0001",
+                            "shot_id": "shot_0001",
+                            "start_frame": 0,
+                            "end_frame": 48,
+                            "start_time": 0.0,
+                            "end_time": 2.0,
+                            "framing_mode": "STATIC_CENTER",
+                        },
+                    },
+                ),
                 client.put(
                     f"/api/v1/jobs/{job_id}/edl",
                     headers={**headers_b, "If-Match": '"v1"'},

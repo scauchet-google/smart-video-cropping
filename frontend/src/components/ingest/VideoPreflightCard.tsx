@@ -1,6 +1,12 @@
-import { AlertCircle, AlertTriangle, Film, Loader2, X } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { AlertCircle, AlertTriangle, Film, Loader2, Replace, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { ALLOWED_UPLOAD_MIME_TYPES } from "@/api/schemas";
+import { validateVideoFile } from "@/components/ingest/UploadDropzone";
 import { formatTimecode } from "@/lib/videoSync";
+
+const REPLACE_ACCEPT = [...ALLOWED_UPLOAD_MIME_TYPES, ".mp4", ".m4v", ".mov", ".webm", ".mkv"].join(
+  ",",
+);
 
 export interface VideoPreflightResult {
   status: "loading" | "ready" | "error";
@@ -39,6 +45,7 @@ export interface VideoPreflightCardProps {
   verticalConfirmed: boolean;
   onVerticalConfirmChange: (confirmed: boolean) => void;
   onPreflightChange: (result: VideoPreflightResult) => void;
+  onReplaceFile?: (file: File) => void;
   onRemove: () => void;
 }
 
@@ -48,9 +55,12 @@ export function VideoPreflightCard({
   verticalConfirmed,
   onVerticalConfirmChange,
   onPreflightChange,
+  onReplaceFile,
   onRemove,
 }: VideoPreflightCardProps) {
   const checkboxId = useId();
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const [replaceError, setReplaceError] = useState<string | null>(null);
   const [result, setResult] = useState<VideoPreflightResult>({
     status: "loading",
     width: null,
@@ -65,6 +75,7 @@ export function VideoPreflightCard({
 
   useEffect(() => {
     let active = true;
+    setReplaceError(null);
     const loadingState: VideoPreflightResult = {
       status: "loading",
       width: null,
@@ -198,9 +209,9 @@ export function VideoPreflightCard({
   }, [file, onPreflightChange]);
 
   return (
-    <div className="rounded-[var(--radius-lg)] border border-border-strong bg-surface p-4">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-        <div className="relative flex aspect-video w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-border bg-bg sm:w-40">
+    <div className="rounded-[var(--radius-lg)] border border-border-strong bg-bg p-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="relative flex aspect-video w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface sm:w-32">
           {result.thumbnailDataUrl ? (
             <img
               src={result.thumbnailDataUrl}
@@ -210,65 +221,96 @@ export function VideoPreflightCard({
           ) : result.status === "loading" ? (
             <Loader2 className="h-5 w-5 animate-spin text-fg-muted" aria-hidden="true" />
           ) : (
-            <Film className="h-6 w-6 text-fg-muted" aria-hidden="true" />
+            <Film className="h-5 w-5 text-fg-muted" aria-hidden="true" />
           )}
         </div>
 
-        <div className="min-w-0 flex-1 space-y-2.5">
+        <div className="min-w-0 flex-1 space-y-1.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="truncate text-sm font-medium text-fg" title={file.name}>
                 {file.name}
               </p>
-              <p className="mt-0.5 font-mono text-xs tabular-nums text-fg-muted">
-                {formatBytes(file.size)}
-                {file.type ? ` · ${file.type}` : ""}
-              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-xs tabular-nums text-fg-muted">
+                <span>{formatBytes(file.size)}</span>
+                {result.status === "loading" && <span>Reading video info…</span>}
+                {result.status === "ready" && result.width !== null && result.height !== null && (
+                  <>
+                    <span className="text-fg-secondary">
+                      {result.width}×{result.height}
+                    </span>
+                    <span>{formatAspectLabel(result.width, result.height)}</span>
+                    {result.durationSec !== null && (
+                      <span>{formatTimecode(result.durationSec)}</span>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={onRemove}
-              aria-label="Remove selected file"
-              className="rounded-[var(--radius-sm)] border border-border-strong bg-surface-elevated p-1 text-fg-muted transition-colors duration-100 hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onReplaceFile && (
+                <>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => replaceInputRef.current?.click()}
+                    className="inline-flex min-h-7 items-center gap-1.5 rounded-[var(--radius-sm)] border border-border-strong bg-surface-elevated px-2.5 py-1 text-xs font-medium text-fg-secondary transition-colors duration-100 hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                  >
+                    <Replace className="h-3.5 w-3.5" aria-hidden="true" />
+                    Replace
+                  </button>
+                  <input
+                    ref={replaceInputRef}
+                    type="file"
+                    accept={REPLACE_ACCEPT}
+                    disabled={disabled}
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const nextFile = e.target.files?.[0];
+                      e.currentTarget.value = "";
+                      if (!nextFile) return;
+                      const err = validateVideoFile(nextFile);
+                      if (err) {
+                        setReplaceError(err);
+                        return;
+                      }
+                      setReplaceError(null);
+                      onReplaceFile(nextFile);
+                    }}
+                  />
+                </>
+              )}
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onRemove}
+                aria-label="Remove selected file"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] border border-border-strong bg-surface-elevated text-fg-muted transition-colors duration-100 hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-
-          {result.status === "loading" && (
-            <p className="text-xs text-fg-muted">Inspecting local video metadata…</p>
-          )}
-
-          {result.status === "ready" && result.width !== null && result.height !== null && (
-            <dl className="grid grid-cols-3 gap-2 rounded-[var(--radius-md)] border border-border bg-bg px-3 py-2">
-              <div>
-                <dt className="text-[11px] text-fg-muted">Resolution</dt>
-                <dd className="font-mono text-xs tabular-nums text-fg">
-                  {result.width}×{result.height}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[11px] text-fg-muted">Aspect</dt>
-                <dd className="font-mono text-xs tabular-nums text-fg">
-                  {formatAspectLabel(result.width, result.height)}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[11px] text-fg-muted">Duration</dt>
-                <dd className="font-mono text-xs tabular-nums text-fg">
-                  {result.durationSec !== null ? formatTimecode(result.durationSec) : "—"}
-                </dd>
-              </div>
-            </dl>
-          )}
         </div>
       </div>
+
+      {replaceError && (
+        <div
+          role="alert"
+          className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-md)] border border-status-error/35 bg-status-error/10 px-3 py-2 text-xs text-status-error"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{replaceError}</span>
+        </div>
+      )}
 
       {result.status === "error" && result.errorMessage && (
         <div
           role="alert"
-          className="mt-3 flex items-start gap-2 rounded-[var(--radius-md)] border border-status-error/35 bg-status-error/10 px-3 py-2.5 text-xs text-status-error"
+          className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-md)] border border-status-error/35 bg-status-error/10 px-3 py-2 text-xs text-status-error"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span>{result.errorMessage}</span>
@@ -278,13 +320,13 @@ export function VideoPreflightCard({
       {result.status === "ready" && result.isVertical && (
         <div
           role="alert"
-          className="mt-3 space-y-2 rounded-[var(--radius-md)] border border-status-warning/35 bg-status-warning/10 px-3 py-2.5 text-xs text-status-warning"
+          className="mt-2.5 space-y-1.5 rounded-[var(--radius-md)] border border-status-warning/35 bg-status-warning/10 px-3 py-2 text-xs text-status-warning"
         >
           <div className="flex items-start gap-2">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
-              This video is already vertical ({result.width}×{result.height}). Smart-Cropping will
-              route it to Fit + Blur rather than cropping sides.
+              This video is already vertical ({result.width}×{result.height}). Shots will use Full
+              width instead of cropping the sides.
             </span>
           </div>
           <label htmlFor={checkboxId} className="flex cursor-pointer items-center gap-2 text-fg">
@@ -294,18 +336,18 @@ export function VideoPreflightCard({
               disabled={disabled}
               checked={verticalConfirmed}
               onChange={(e) => onVerticalConfirmChange(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-border-strong"
+              className="h-4 w-4 rounded border-border-strong"
             />
-            <span>Continue uploading vertical source anyway</span>
+            <span>Continue with vertical video anyway</span>
           </label>
         </div>
       )}
 
       {result.status === "ready" && result.isLowRes && (
-        <div className="mt-3 flex items-start gap-2 rounded-[var(--radius-md)] border border-status-warning/30 bg-status-warning/8 px-3 py-2 text-xs text-status-warning">
+        <div className="mt-2.5 flex items-start gap-2 rounded-[var(--radius-md)] border border-status-warning/30 bg-status-warning/8 px-3 py-2 text-xs text-status-warning">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <span>
-            Source height is below 720p ({result.height}px). Output will cap at 720×1280 to prevent
+            Source height is below 720p ({result.height}px). Output will cap at 720×1280 to avoid
             excessive upscaling blur.
           </span>
         </div>

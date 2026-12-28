@@ -420,7 +420,12 @@ def test_db_reporter_stage2_chapter_progress(tmp_path: Path) -> None:
             await engine.dispose()
 
     events = asyncio.run(_read_events())
-    assert any("Gemini Helium" in msg and pct == 45 for pct, msg, _ in events)
+    assert any("Choosing framing" in msg and pct == 45 for pct, msg, _ in events)
+    assert all(
+        token not in msg
+        for _, msg, _ in events
+        for token in ("HITL", "Air Gap", "EDL", "Gemini Helium")
+    )
     last_pct, last_msg, last_payload = events[-1]
     assert last_pct == 65  # 45 + round(40 * 2/4)
     assert "2/4" in last_msg

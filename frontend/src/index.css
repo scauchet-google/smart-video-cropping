@@ -47,6 +47,7 @@
     background-color: var(--color-bg);
     color: var(--color-fg);
     margin: 0;
+    overflow-x: clip;
   }
 
   /* Native modal dialog scroll containment (Modern Web Guidance) */

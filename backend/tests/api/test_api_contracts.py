@@ -919,3 +919,653 @@ async def test_job_thumbnail_direct_and_midpoints_zip_backfill(harness: _AppHarn
     assert thumb_res.headers["cache-control"] == "private, max-age=3600"
     assert thumb_res.content == bright_jpg
     assert harness.storage.read_bytes(f"artifacts/{job_id}/thumbnail.jpg") == bright_jpg
+
+
+@pytest.mark.api
+async def test_edl_solve_endpoint_modes_validation_and_no_version_bump(
+    harness: _AppHarness,
+) -> None:
+    headers = {"X-Dev-Tenant-Id": "tenant-solve"}
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Solve Preview Test", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+
+    # Before analysis artifacts exist -> 409 Conflict
+    pre_solve = await harness.client.post(
+        f"/api/v1/jobs/{job_id}/edl/solve",
+        headers=headers,
+        json={
+            "target_aspect": "9:16",
+            "segment": {
+                "segment_id": "seg_0001",
+                "shot_id": "shot_0001",
+                "start_frame": 0,
+                "end_frame": 48,
+                "start_time": 0.0,
+                "end_time": 2.0,
+                "framing_mode": "STATIC_CENTER",
+            },
+        },
+    )
+    assert pre_solve.status_code == 409
+
+    await _simulate_analysis_complete(harness, job_id=job_id, tenant_id="tenant-solve")
+
+    # Incomplete split (missing secondary_track_id) -> 422
+    bad_split = await harness.client.post(
+        f"/api/v1/jobs/{job_id}/edl/solve",
+        headers=headers,
+        json={
+            "target_aspect": "9:16",
+            "segment": {
+                "segment_id": "seg_0001",
+                "shot_id": "shot_0001",
+                "start_frame": 0,
+                "end_frame": 48,
+                "start_time": 0.0,
+                "end_time": 2.0,
+                "framing_mode": "SPLIT_SCREEN_2UP",
+                "primary_track_id": 1,
+                "secondary_track_id": None,
+            },
+        },
+    )
+    assert bad_split.status_code == 422
+
+    # Valid solves across TRACK_SUBJECT, STATIC_CENTER, FIT_WIDTH_BLUR_PAD, MANUAL_CROP
+    modes_payloads: list[dict[str, Any]] = [
+        {
+            "segment_id": "seg_0001",
+            "shot_id": "shot_0001",
+            "start_frame": 0,
+            "end_frame": 48,
+            "start_time": 0.0,
+            "end_time": 2.0,
+            "framing_mode": "TRACK_SUBJECT",
+            "smoothing_preset": "RESPONSIVE",
+            "primary_track_id": 1,
+        },
+        {
+            "segment_id": "seg_0001",
+            "shot_id": "shot_0001",
+            "start_frame": 0,
+            "end_frame": 48,
+            "start_time": 0.0,
+            "end_time": 2.0,
+            "framing_mode": "STATIC_CENTER",
+            "smoothing_preset": "LOCKED",
+        },
+        {
+            "segment_id": "seg_0001",
+            "shot_id": "shot_0001",
+            "start_frame": 0,
+            "end_frame": 48,
+            "start_time": 0.0,
+            "end_time": 2.0,
+            "framing_mode": "FIT_WIDTH_BLUR_PAD",
+            "smoothing_preset": "LOCKED",
+        },
+        {
+            "segment_id": "seg_0001",
+            "shot_id": "shot_0001",
+            "start_frame": 0,
+            "end_frame": 48,
+            "start_time": 0.0,
+            "end_time": 2.0,
+            "framing_mode": "MANUAL_CROP",
+            "smoothing_preset": "LOCKED",
+            "manual_keyframes": [
+                {"frame_idx": 0, "time_sec": 0.0, "cx": 0.3, "cy": 0.5, "zoom": 1.2}
+            ],
+        },
+    ]
+
+    results = []
+    for seg_patch in modes_payloads:
+        res = await harness.client.post(
+            f"/api/v1/jobs/{job_id}/edl/solve",
+            headers=headers,
+            json={"target_aspect": "9:16", "segment": seg_patch},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["segment_id"] == "seg_0001"
+        assert len(body["preview_path"]) == 48
+        results.append(body["preview_path"])
+
+    track_path, static_path, blur_path, manual_path = results
+    assert static_path[0]["cx"] == pytest.approx(0.5, abs=1e-4)
+    assert blur_path[0]["w_norm"] == pytest.approx(1.0, abs=1e-4)
+    assert manual_path[0]["cx"] == pytest.approx(0.3, abs=1e-4)
+    assert track_path[0]["cx"] != pytest.approx(manual_path[0]["cx"], abs=0.05)
+
+    # Verify solving did NOT bump active_edl_version or write edl_v2.json
+    detail = (await harness.client.get(f"/api/v1/jobs/{job_id}", headers=headers)).json()
+    assert detail["active_edl_version"] == 1
+    assert harness.storage.read_json(f"artifacts/{job_id}/edl_v2.json") is None
+
+
+@pytest.mark.api
+async def test_put_edl_preserves_needs_review_copies_split_metadata_and_updates_clipping(
+    harness: _AppHarness,
+) -> None:
+    headers = {"X-Dev-Tenant-Id": "tenant-review"}
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "Review Queue Test", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+
+    # Seed manifest/registry/plan with wide clipped subject (shot_0001) and clean subject
+    manifest, registry, plan = _sample_artifacts(job_id)
+    wide_track = registry.tracks[0].model_copy(
+        update={
+            "frames": [
+                TrackFrame(
+                    frame_idx=0,
+                    time_sec=0.0,
+                    bbox=NormalizedBox(x_min=0.10, y_min=0.15, x_max=0.90, y_max=0.80),
+                ),
+                TrackFrame(
+                    frame_idx=47,
+                    time_sec=1.958,
+                    bbox=NormalizedBox(x_min=0.10, y_min=0.15, x_max=0.90, y_max=0.80),
+                ),
+            ]
+        }
+    )
+    registry = registry.model_copy(update={"tracks": [wide_track, registry.tracks[1]]})
+    flagged_seg0 = plan.segments[0].model_copy(
+        update={
+            "confidence": 0.62,
+            "needs_review": True,
+            "review_reasons": ["director_flagged_review", "subject_clipped"],
+            "rationale": "Wide two-person frame.",
+        }
+    )
+    plan = plan.model_copy(update={"segments": [flagged_seg0, plan.segments[1]]})
+
+    man_path = f"artifacts/{job_id}/media_manifest.json"
+    reg_path = f"artifacts/{job_id}/track_registry.json"
+    edl_path = f"artifacts/{job_id}/edl_v1.json"
+    harness.storage.write_json(man_path, manifest.model_dump(mode="json"))
+    harness.storage.write_json(reg_path, registry.model_dump(mode="json"))
+    harness.storage.write_json(edl_path, plan.model_dump(mode="json"))
+
+    async with harness.session_factory() as session:
+        repo = JobRepository(session)
+        await repo.transition_status(
+            job_id,
+            "tenant-review",
+            expected_status=JobStatus.QUEUED_ANALYSIS,
+            new_status=JobStatus.ANALYZING,
+            stage="STAGE_0_PROBE",
+            progress_pct=30,
+            message="Probing source.",
+            media_manifest_gcs=f"gs://fsa-smart-crop/{man_path}",
+            duration_sec=manifest.media.duration_sec,
+        )
+        await repo.save_edl_version(
+            job_id,
+            "tenant-review",
+            expected_edl_version=0,
+            author_type="SYSTEM",
+            author_id="gemini-helium",
+            edl_gcs_uri=f"gs://fsa-smart-crop/{edl_path}",
+            edl_summary={"segment_count": 2},
+        )
+        await repo.transition_status(
+            job_id,
+            "tenant-review",
+            expected_status=JobStatus.ANALYZING,
+            new_status=JobStatus.AWAITING_AUDIT,
+            stage="AWAITING_AUDIT",
+            progress_pct=100,
+            message="Ready for review.",
+            track_registry_gcs=f"gs://fsa-smart-crop/{reg_path}",
+        )
+
+    # 1. Approve seg_0001 (reviewed=True) -> needs_review stays True so count survives reload
+    put_v2 = await harness.client.put(
+        f"/api/v1/jobs/{job_id}/edl",
+        headers={**headers, "If-Match": '"v1"'},
+        json={
+            "smoothing_preset": "CINEMATIC",
+            "wide_fallback": "FIT_WIDTH_BLUR_PAD",
+            "target_aspect": "9:16",
+            "segments": [
+                {
+                    "segment_id": "seg_0001",
+                    "shot_id": "shot_0001",
+                    "start_frame": 0,
+                    "end_frame": 48,
+                    "start_time": 0.0,
+                    "end_time": 2.0,
+                    "framing_mode": "TRACK_SUBJECT",
+                    "smoothing_preset": "CINEMATIC",
+                    "primary_track_id": 1,
+                    "reviewed": True,
+                },
+                {
+                    "segment_id": "seg_0002",
+                    "shot_id": "shot_0002",
+                    "start_frame": 48,
+                    "end_frame": 96,
+                    "start_time": 2.0,
+                    "end_time": 4.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": False,
+                },
+            ],
+        },
+    )
+    assert put_v2.status_code == 200
+    seg0_v2 = put_v2.json()["edl"]["segments"][0]
+    assert seg0_v2["reviewed"] is True
+    assert seg0_v2["needs_review"] is True
+    assert "director_flagged_review" in seg0_v2["review_reasons"]
+    assert "subject_clipped" in seg0_v2["review_reasons"]
+
+    # 2. Switch seg_0001 to FIT_WIDTH_BLUR_PAD AND split shot_0001 into two segments ->
+    #    a) subject_clipped is cleared on both halves
+    #    b) new split segment inherits confidence, needs_review, review_reasons, and rationale
+    put_v3 = await harness.client.put(
+        f"/api/v1/jobs/{job_id}/edl",
+        headers={**headers, "If-Match": '"v2"'},
+        json={
+            "smoothing_preset": "CINEMATIC",
+            "wide_fallback": "FIT_WIDTH_BLUR_PAD",
+            "target_aspect": "9:16",
+            "segments": [
+                {
+                    "segment_id": "seg_0001",
+                    "shot_id": "shot_0001",
+                    "start_frame": 0,
+                    "end_frame": 24,
+                    "start_time": 0.0,
+                    "end_time": 1.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": True,
+                },
+                {
+                    "segment_id": "seg_0001_split_b",
+                    "shot_id": "shot_0001",
+                    "start_frame": 24,
+                    "end_frame": 48,
+                    "start_time": 1.0,
+                    "end_time": 2.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": False,
+                },
+                {
+                    "segment_id": "seg_0002",
+                    "shot_id": "shot_0002",
+                    "start_frame": 48,
+                    "end_frame": 96,
+                    "start_time": 2.0,
+                    "end_time": 4.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": False,
+                },
+            ],
+        },
+    )
+    assert put_v3.status_code == 200
+    segs_v3 = put_v3.json()["edl"]["segments"]
+    assert len(segs_v3) == 3
+    first_half, split_half = segs_v3[0], segs_v3[1]
+    assert "subject_clipped" not in first_half["review_reasons"]
+    assert first_half["needs_review"] is True
+    assert first_half["reviewed"] is True
+    assert split_half["confidence"] == pytest.approx(0.62)
+    assert split_half["needs_review"] is True
+    assert "director_flagged_review" in split_half["review_reasons"]
+    assert "subject_clipped" not in split_half["review_reasons"]
+    assert split_half["rationale"] == "Wide two-person frame."
+
+    # 3. Switching split_half back to TRACK_SUBJECT on the wide subject re-adds subject_clipped
+    put_v4 = await harness.client.put(
+        f"/api/v1/jobs/{job_id}/edl",
+        headers={**headers, "If-Match": '"v3"'},
+        json={
+            "smoothing_preset": "CINEMATIC",
+            "wide_fallback": "FIT_WIDTH_BLUR_PAD",
+            "target_aspect": "9:16",
+            "segments": [
+                {
+                    "segment_id": "seg_0001",
+                    "shot_id": "shot_0001",
+                    "start_frame": 0,
+                    "end_frame": 24,
+                    "start_time": 0.0,
+                    "end_time": 1.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": True,
+                },
+                {
+                    "segment_id": "seg_0001_split_b",
+                    "shot_id": "shot_0001",
+                    "start_frame": 24,
+                    "end_frame": 48,
+                    "start_time": 1.0,
+                    "end_time": 2.0,
+                    "framing_mode": "TRACK_SUBJECT",
+                    "smoothing_preset": "CINEMATIC",
+                    "primary_track_id": 1,
+                    "reviewed": False,
+                },
+                {
+                    "segment_id": "seg_0002",
+                    "shot_id": "shot_0002",
+                    "start_frame": 48,
+                    "end_frame": 96,
+                    "start_time": 2.0,
+                    "end_time": 4.0,
+                    "framing_mode": "FIT_WIDTH_BLUR_PAD",
+                    "smoothing_preset": "LOCKED",
+                    "reviewed": False,
+                },
+            ],
+        },
+    )
+    assert put_v4.status_code == 200
+    assert "subject_clipped" in put_v4.json()["edl"]["segments"][1]["review_reasons"]
+
+
+@pytest.mark.api
+async def test_contact_sheets_lazy_build_and_423_shot_signing_cap(
+    harness: _AppHarness,
+) -> None:
+    import io
+    import zipfile
+    from unittest.mock import patch
+
+    from PIL import Image
+
+    headers = {"X-Dev-Tenant-Id": "tenant-sheets"}
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "423 Shot Broadcast", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+
+    shot_count = 423
+    fps = 24
+    media = MediaProfile(
+        source_codec="h264",
+        coded_width=1280,
+        coded_height=720,
+        display_width=1280,
+        display_height=720,
+        source_fps_avg="24/1",
+        target_fps_num=fps,
+        target_fps_den=1,
+        duration_sec=float(shot_count),
+        total_frames=shot_count * fps,
+        pix_fmt="yuv420p",
+    )
+
+    sample_jpg_buf = io.BytesIO()
+    Image.new("RGB", (64, 36), (40, 120, 200)).save(sample_jpg_buf, format="JPEG", quality=75)
+    sample_jpg = sample_jpg_buf.getvalue()
+
+    shots: list[ShotSegment] = []
+    decisions: list[ShotDecision] = []
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for i in range(shot_count):
+            sid = f"shot_{i + 1:04d}"
+            sf = i * fps
+            ef = (i + 1) * fps
+            shots.append(
+                ShotSegment(
+                    shot_id=sid,
+                    start_frame=sf,
+                    end_frame=ef,
+                    start_time=float(i),
+                    end_time=float(i + 1),
+                    # Even if legacy som_keyframe_gcs_uri is present, sheets must prevent 423 signs
+                    som_keyframe_gcs_uri=f"gs://fsa-smart-crop/artifacts/{job_id}/thumbs/{sid}.jpg",
+                )
+            )
+            decisions.append(
+                ShotDecision(
+                    segment_id=f"seg_{i + 1:04d}",
+                    shot_id=sid,
+                    start_frame=sf,
+                    end_frame=ef,
+                    start_time=float(i),
+                    end_time=float(i + 1),
+                    framing_mode=FramingMode.STATIC_CENTER,
+                )
+            )
+            zf.writestr(f"{sid}.jpg", sample_jpg)
+
+    midpoints_path = f"artifacts/{job_id}/midpoints.zip"
+    man_path = f"artifacts/{job_id}/media_manifest.json"
+    reg_path = f"artifacts/{job_id}/track_registry.json"
+    edl_path = f"artifacts/{job_id}/edl_v1.json"
+
+    manifest = MediaManifest(
+        job_id=job_id,
+        media=media,
+        shots=shots,
+        midpoints_archive_gcs_uri=f"gs://fsa-smart-crop/{midpoints_path}",
+    )
+    registry = TrackRegistry(job_id=job_id, media=media, shots=shots, tracks=[])
+    plan = FramingPlan(job_id=job_id, edl_version=1, segments=decisions)
+
+    harness.storage.seed_object(midpoints_path, zbuf.getvalue())
+    harness.storage.write_json(man_path, manifest.model_dump(mode="json"))
+    harness.storage.write_json(reg_path, registry.model_dump(mode="json"))
+    harness.storage.write_json(edl_path, plan.model_dump(mode="json"))
+
+    async with harness.session_factory() as session:
+        repo = JobRepository(session)
+        await repo.transition_status(
+            job_id,
+            "tenant-sheets",
+            expected_status=JobStatus.QUEUED_ANALYSIS,
+            new_status=JobStatus.ANALYZING,
+            stage="STAGE_0_PROBE",
+            progress_pct=30,
+            message="Probing.",
+            media_manifest_gcs=f"gs://fsa-smart-crop/{man_path}",
+            duration_sec=media.duration_sec,
+        )
+        await repo.save_edl_version(
+            job_id,
+            "tenant-sheets",
+            expected_edl_version=0,
+            author_type="SYSTEM",
+            author_id="gemini-helium",
+            edl_gcs_uri=f"gs://fsa-smart-crop/{edl_path}",
+            edl_summary={"segment_count": shot_count},
+        )
+        await repo.transition_status(
+            job_id,
+            "tenant-sheets",
+            expected_status=JobStatus.ANALYZING,
+            new_status=JobStatus.AWAITING_AUDIT,
+            stage="AWAITING_AUDIT",
+            progress_pct=100,
+            message="Ready for review.",
+            track_registry_gcs=f"gs://fsa-smart-crop/{reg_path}",
+        )
+
+    orig_sign = harness.storage.sign_read_url
+    with patch.object(harness.storage, "sign_read_url", wraps=orig_sign) as sign_spy:
+        res1 = await harness.client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers)
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert len(body1["thumbnail_sheets"]) == 5
+        assert len(body1["shot_thumbnail_tiles"]) == 423
+        assert body1["signed_thumbnails"] == {}
+        # 1 source video URL + 5 contact sheet URLs = 6 total (<= 5 sheet signatures!)
+        sheet_calls = [c for c in sign_spy.call_args_list if "contact_sheet_" in str(c.args[0])]
+        assert len(sheet_calls) == 5
+        assert sign_spy.call_count == 6
+
+    # Verify sheets and updated manifest were persisted
+    for idx in range(5):
+        sheet_bytes = harness.storage.read_bytes(f"artifacts/{job_id}/contact_sheet_{idx}.jpg")
+        assert sheet_bytes is not None and sheet_bytes.startswith(b"\xff\xd8")
+    updated_manifest = harness.storage.read_json(man_path)
+    assert updated_manifest is not None
+    assert len(updated_manifest["contact_sheets"]) == 5
+
+    # Second open signs only the 5 cached sheets + 1 source video without rebuilding
+    with patch.object(harness.storage, "sign_read_url", wraps=orig_sign) as sign_spy_2:
+        res2 = await harness.client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers)
+        assert res2.status_code == 200
+        assert len(res2.json()["thumbnail_sheets"]) == 5
+        assert len(res2.json()["shot_thumbnail_tiles"]) == 423
+        assert sign_spy_2.call_count == 6
+
+
+@pytest.mark.api
+async def test_demos_thumbnail_url_generation_and_caching(
+    harness: _AppHarness, tmp_path: Path
+) -> None:
+    import asyncio
+    import io
+    import subprocess
+
+    from PIL import Image
+
+    headers = {"X-Dev-Tenant-Id": "tenant-demo-thumbs"}
+
+    # Generate a real 1-second colored synthetic MP4 and seed it in storage
+    sample_mp4 = tmp_path / "ForBiggerFun.mp4"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#336699:s=640x360:r=24:d=1.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(sample_mp4),
+        ],
+        check=True,
+    )
+    harness.storage.seed_object("sample/ForBiggerFun.mp4", sample_mp4.read_bytes())
+
+    demos_res = await harness.client.get("/api/v1/demos", headers=headers)
+    assert demos_res.status_code == 200
+    assert "gs://" not in demos_res.text
+    demos = demos_res.json()["demos"]
+    assert len(demos) >= 1
+    for demo in demos:
+        assert demo["thumbnail_url"] == f"/api/v1/demos/{demo['demo_id']}/thumbnail"
+
+    # First fetch extracts a real JPEG poster and caches sample/.posters/for_bigger_fun.jpg
+    thumb_res = await harness.client.get("/api/v1/demos/for_bigger_fun/thumbnail", headers=headers)
+    assert thumb_res.status_code == 200
+    assert thumb_res.headers["content-type"] == "image/jpeg"
+    assert thumb_res.headers["cache-control"] == "private, max-age=3600"
+    assert thumb_res.content.startswith(b"\xff\xd8")
+    with Image.open(io.BytesIO(thumb_res.content)) as img:
+        assert img.width > 0 and img.height > 0
+
+    cached = harness.storage.read_bytes("sample/.posters/for_bigger_fun.jpg")
+    assert cached == thumb_res.content
+
+    # Unknown or traversal demo_id returns 404
+    assert (
+        await harness.client.get("/api/v1/demos/nonexistent_clip/thumbnail", headers=headers)
+    ).status_code == 404
+
+
+@pytest.mark.api
+async def test_utc_timezone_serialization_and_clean_event_messages(
+    harness: _AppHarness,
+) -> None:
+    headers = {"X-Dev-Tenant-Id": "tenant-utc"}
+
+    def _assert_utc_iso(value: str | None) -> None:
+        assert value is not None
+        assert value.endswith("Z") or value.endswith("+00:00"), f"Not UTC ISO: {value!r}"
+
+    create_res = await harness.client.post(
+        "/api/v1/jobs",
+        headers=headers,
+        json={"source_type": "DEMO", "title": "UTC Test", "demo_id": "for_bigger_fun"},
+    )
+    assert create_res.status_code == 202
+    job_id = create_res.json()["job_id"]
+    await _simulate_analysis_complete(harness, job_id=job_id, tenant_id="tenant-utc")
+
+    # Trigger and complete a render so render_run timestamps are exercised too
+    r_res = await harness.client.post(
+        f"/api/v1/jobs/{job_id}/render",
+        headers={**headers, "Idempotency-Key": "utc-render-1"},
+        json={"edl_version": 1, "target_aspect": "9:16", "smoothing_preset": "CINEMATIC"},
+    )
+    assert r_res.status_code == 202
+    run_id = r_res.json()["render_run_id"]
+    async with harness.session_factory() as session:
+        repo = JobRepository(session)
+        await repo.complete_render_run(
+            job_id,
+            "tenant-utc",
+            run_id,
+            output_gcs_uri=f"gs://fsa-smart-crop/outputs/tenant-utc/{job_id}/{run_id}/final.mp4",
+            output_bytes=1024,
+            codec_summary={"video": "h264", "audio": "aac", "width": 1080, "height": 1920},
+            duration_ms=2500,
+        )
+
+    # 1. GET /jobs
+    list_body = (await harness.client.get("/api/v1/jobs", headers=headers)).json()
+    _assert_utc_iso(list_body["items"][0]["created_at"])
+    _assert_utc_iso(list_body["items"][0]["updated_at"])
+
+    # 2. GET /jobs/{id}
+    detail = (await harness.client.get(f"/api/v1/jobs/{job_id}", headers=headers)).json()
+    _assert_utc_iso(detail["created_at"])
+    _assert_utc_iso(detail["updated_at"])
+    _assert_utc_iso(detail["latest_render_run"]["created_at"])
+    _assert_utc_iso(detail["latest_render_run"]["completed_at"])
+
+    # 3. GET /jobs/{id}/edl & /download
+    edl_body = (await harness.client.get(f"/api/v1/jobs/{job_id}/edl", headers=headers)).json()
+    _assert_utc_iso(edl_body["expires_at"])
+    dl_body = (await harness.client.get(f"/api/v1/jobs/{job_id}/download", headers=headers)).json()
+    _assert_utc_iso(dl_body["expires_at"])
+
+    # 4. GET /jobs/{id}/events -> UTC timestamps, QUEUED_ANALYSIS present, zero raw jargon
+    sse = await harness.client.get(f"/api/v1/jobs/{job_id}/events?once=true", headers=headers)
+    assert sse.status_code == 200
+    events, _ = _parse_sse_events(sse.text)
+    queued_events = [ev for ev in events if ev["data"]["status"] == "QUEUED_ANALYSIS"]
+    assert len(queued_events) >= 1
+    for ev in events:
+        _assert_utc_iso(ev["data"]["created_at"])
+        msg = ev["data"]["message"]
+        assert "HITL" not in msg
+        assert "Air Gap" not in msg
+        assert "EDL" not in msg

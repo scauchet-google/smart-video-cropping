@@ -4,7 +4,21 @@ import { z } from "zod";
 // Helpers
 // ---------------------------------------------------------------------------
 
-const IsoDateTimeSchema = z.string().datetime({ offset: true, local: true });
+const NAIVE_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/** Normalizes naive ISO datetime strings (no Z or +/-offset) as UTC by appending Z. */
+export function normalizeUtcIsoDateTime(value: string): string {
+  const trimmed = value.trim();
+  if (NAIVE_ISO_DATETIME_RE.test(trimmed)) {
+    return `${trimmed.replace(" ", "T")}Z`;
+  }
+  return trimmed;
+}
+
+export const IsoDateTimeSchema = z.preprocess(
+  (val) => (typeof val === "string" ? normalizeUtcIsoDateTime(val) : val),
+  z.string().datetime({ offset: true }),
+);
 
 const SafeMediaUrlSchema = z
   .string()
@@ -159,6 +173,7 @@ export const TrackFrameSchema = z.object({
   gaze_dir_x: z.number().min(-1).max(1).default(0),
   lip_activity: z.number().min(0).max(1).default(0),
   speaking_score: z.number().min(0).max(1).default(0),
+  active_speaker: z.boolean().nullable().optional(),
   face_landmarks: FaceLandmarksSchema.nullable().optional(),
 });
 export type TrackFrame = z.infer<typeof TrackFrameSchema>;
@@ -296,6 +311,19 @@ export const RenderRunStatusSchema = z.enum([
 ]);
 export type RenderRunStatus = z.infer<typeof RenderRunStatusSchema>;
 
+export const CodecSummarySchema = z
+  .object({
+    video: z.string().nullable().optional(),
+    audio: z.string().nullable().optional(),
+    width: z.number().int().positive().nullable().optional(),
+    height: z.number().int().positive().nullable().optional(),
+    color_space: z.string().nullable().optional(),
+    color_primaries: z.string().nullable().optional(),
+    faststart: z.boolean().nullable().optional(),
+  })
+  .passthrough();
+export type CodecSummary = z.infer<typeof CodecSummarySchema>;
+
 export const RenderRunSummarySchema = z.object({
   id: z.string().min(1),
   edl_version: z.number().int().min(1),
@@ -304,7 +332,7 @@ export const RenderRunSummarySchema = z.object({
   status: RenderRunStatusSchema,
   task_count: z.number().int().min(1).default(1),
   output_bytes: z.number().int().nonnegative().nullable().optional(),
-  codec_summary: z.record(z.string(), z.unknown()).default({}),
+  codec_summary: CodecSummarySchema.default({}),
   duration_ms: z.number().int().nonnegative().nullable().optional(),
   error_code: z.string().nullable().optional(),
   error_message: z.string().nullable().optional(),
@@ -408,12 +436,43 @@ export const EdlUpdateRequestSchema = z.object({
 });
 export type EdlUpdateRequest = z.infer<typeof EdlUpdateRequestSchema>;
 
+export const ShotThumbnailTileSchema = z.object({
+  sheet_index: z.number().int().nonnegative(),
+  col: z.number().int().nonnegative(),
+  row: z.number().int().nonnegative(),
+});
+export type ShotThumbnailTile = z.infer<typeof ShotThumbnailTileSchema>;
+
+export const SignedContactSheetSchema = z.object({
+  sheet_index: z.number().int().nonnegative(),
+  url: SafeMediaUrlSchema,
+  columns: z.number().int().positive().default(10),
+  rows: z.number().int().positive().default(10),
+  tile_width: z.number().int().positive().default(160),
+  tile_height: z.number().int().positive().default(90),
+});
+export type SignedContactSheet = z.infer<typeof SignedContactSheetSchema>;
+
+export const EdlSolveRequestSchema = z.object({
+  target_aspect: TargetAspectSchema.default("9:16"),
+  segment: EdlShotPatchSchema,
+});
+export type EdlSolveRequest = z.infer<typeof EdlSolveRequestSchema>;
+
+export const EdlSolveResponseSchema = z.object({
+  segment_id: z.string().min(1),
+  preview_path: z.array(PreviewPathPointSchema).default([]),
+});
+export type EdlSolveResponse = z.infer<typeof EdlSolveResponseSchema>;
+
 export const EdlResponseSchema = z.object({
   edl: FramingPlanSchema,
   track_summaries: z.array(TrackSchema),
   media_profile: MediaProfileSchema,
   signed_source_url: SafeMediaUrlSchema,
   signed_thumbnails: z.record(z.string(), SafeMediaUrlSchema).default({}),
+  thumbnail_sheets: z.array(SignedContactSheetSchema).default([]),
+  shot_thumbnail_tiles: z.record(z.string(), ShotThumbnailTileSchema).default({}),
   expires_at: IsoDateTimeSchema,
 });
 export type EdlResponse = z.infer<typeof EdlResponseSchema>;
@@ -436,7 +495,7 @@ export const DownloadResponseSchema = z.object({
   download_url: SafeMediaUrlSchema,
   filename: z.string().min(1),
   bytes: z.number().int().nonnegative(),
-  codec_summary: z.record(z.string(), z.unknown()).default({}),
+  codec_summary: CodecSummarySchema.default({}),
   expires_at: IsoDateTimeSchema,
 });
 export type DownloadResponse = z.infer<typeof DownloadResponseSchema>;
