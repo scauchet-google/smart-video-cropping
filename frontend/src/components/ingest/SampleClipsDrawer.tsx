@@ -67,11 +67,16 @@ export function SampleClipsDrawer({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className="flex min-h-10 w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition-colors duration-100 hover:bg-surface-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        className="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-100 hover:bg-surface-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
       >
         <div className="flex items-center gap-2">
           <Film className="h-4 w-4 text-status-analyzing" aria-hidden="true" />
           <span className="text-sm font-medium text-fg">Or try a sample clip</span>
+          {loadedOnce && demos.length > 0 && (
+            <span className="rounded-full border border-border-strong bg-surface-elevated px-2 py-0.5 font-mono text-xs tabular-nums text-fg-muted">
+              {demos.length}
+            </span>
+          )}
         </div>
         {open ? (
           <ChevronDown className="h-4 w-4 shrink-0 text-fg-muted" aria-hidden="true" />
@@ -81,13 +86,13 @@ export function SampleClipsDrawer({
       </button>
 
       {open && (
-        <div className="border-t border-border p-3">
+        <div className="border-t border-border p-4">
           {loading ? (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {["sk-1", "sk-2", "sk-3"].map((id) => (
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-3.5">
+              {["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"].map((id) => (
                 <div
                   key={id}
-                  className="h-36 animate-pulse rounded-[var(--radius-md)] border border-border bg-surface-elevated"
+                  className="aspect-video animate-pulse rounded-[var(--radius-md)] border border-border bg-surface-elevated"
                 />
               ))}
             </div>
@@ -106,16 +111,16 @@ export function SampleClipsDrawer({
           ) : demos.length === 0 ? (
             <p className="text-xs text-fg-muted">No sample clips are available right now.</p>
           ) : (
-            <div className="grid max-h-52 grid-cols-1 gap-2.5 overflow-y-auto pr-0.5 sm:grid-cols-3 custom-scrollbar">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(210px,1fr))] gap-3.5">
               {demos.map((demo) => {
                 const isLaunching = launchingDemoId === demo.demo_id;
                 const hasPoster = Boolean(demo.thumbnail_url) && !failedPosters.has(demo.demo_id);
                 return (
                   <div
                     key={demo.demo_id}
-                    className="flex flex-col overflow-hidden rounded-[var(--radius-md)] border border-border-strong bg-bg"
+                    className="flex min-w-0 flex-col overflow-hidden rounded-[var(--radius-md)] border border-border-strong bg-bg transition-colors duration-100 hover:border-fg-muted/50"
                   >
-                    <div className="relative flex h-24 w-full items-center justify-center overflow-hidden border-b border-border bg-surface-elevated">
+                    <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden border-b border-border bg-surface-elevated">
                       {hasPoster && demo.thumbnail_url ? (
                         <img
                           src={
@@ -124,7 +129,7 @@ export function SampleClipsDrawer({
                               : demo.thumbnail_url
                           }
                           alt={`Poster for ${demo.title}`}
-                          className="h-full w-full object-cover"
+                          className="block h-full w-full object-cover"
                           onError={() =>
                             setFailedPosters((prev) => {
                               if (prev.has(demo.demo_id)) return prev;
@@ -138,18 +143,18 @@ export function SampleClipsDrawer({
                         <Film className="h-6 w-6 text-fg-muted" aria-hidden="true" />
                       )}
                       {demo.duration_sec > 0 && (
-                        <span className="absolute right-1.5 bottom-1.5 rounded-[var(--radius-sm)] border border-border-strong bg-bg/90 px-1.5 py-0.5 font-mono text-xs tabular-nums text-fg">
+                        <span className="absolute right-2 bottom-2 rounded-[var(--radius-sm)] border border-border-strong bg-bg/90 px-1.5 py-0.5 font-mono text-xs tabular-nums text-fg">
                           {formatTimecode(demo.duration_sec)}
                         </span>
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+                    <div className="flex items-center justify-between gap-2 px-3 py-2.5">
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-xs font-medium text-fg" title={demo.title}>
                           {demo.title}
                         </p>
-                        <p className="truncate text-xs text-fg-muted" title={demo.archetype}>
+                        <p className="mt-0.5 truncate text-xs text-fg-muted" title={demo.archetype}>
                           {demo.archetype}
                         </p>
                       </div>
@@ -159,7 +164,7 @@ export function SampleClipsDrawer({
                         disabled={disabled || launchingDemoId !== null}
                         onClick={() => onLaunchDemo(demo)}
                         aria-label={`Run ${demo.title}`}
-                        className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-2.5 py-1 text-xs font-medium text-fg transition-colors duration-100 hover:border-accent hover:bg-accent hover:text-accent-fg disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                        className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-2.5 py-1 text-xs font-medium text-fg transition-colors duration-100 hover:border-accent hover:bg-accent hover:text-accent-fg disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                       >
                         {isLaunching ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

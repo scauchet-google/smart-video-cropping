@@ -209,19 +209,19 @@ export function VideoPreflightCard({
   }, [file, onPreflightChange]);
 
   return (
-    <div className="rounded-[var(--radius-lg)] border border-border-strong bg-bg p-3">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-        <div className="relative flex aspect-video w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface sm:w-32">
+    <div className="rounded-[var(--radius-lg)] border border-border-strong bg-bg p-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+        <div className="relative flex aspect-video w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface sm:w-52 lg:w-60">
           {result.thumbnailDataUrl ? (
             <img
               src={result.thumbnailDataUrl}
               alt={`Preview frame of ${file.name}`}
-              className="h-full w-full object-contain"
+              className="block h-full w-full object-contain"
             />
           ) : result.status === "loading" ? (
             <Loader2 className="h-5 w-5 animate-spin text-fg-muted" aria-hidden="true" />
           ) : (
-            <Film className="h-5 w-5 text-fg-muted" aria-hidden="true" />
+            <Film className="h-6 w-6 text-fg-muted" aria-hidden="true" />
           )}
         </div>
 
