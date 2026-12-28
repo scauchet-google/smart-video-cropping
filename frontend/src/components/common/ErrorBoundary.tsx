@@ -45,11 +45,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             </div>
             <div className="min-w-0 flex-1 space-y-2">
               <h1 className="text-base font-semibold tracking-tight text-fg">
-                Studio View Encountered an Error
+                Something went wrong
               </h1>
               <p className="text-sm leading-relaxed text-fg-secondary">{this.state.message}</p>
               <p className="text-xs text-fg-muted">
-                Your persisted job state and saved EDL revisions remain safe on the server.
+                Your project and saved versions remain safe on the server.
               </p>
             </div>
           </div>
@@ -58,24 +58,24 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <button
               type="button"
               onClick={this.handleReset}
-              className="inline-flex items-center gap-2 rounded-[var(--radius-md)] bg-accent px-3.5 py-2 text-sm font-medium text-accent-fg transition-colors duration-150 hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              className="inline-flex min-h-9 items-center gap-2 rounded-[var(--radius-md)] bg-accent px-3.5 py-2 text-sm font-medium text-accent-fg transition-colors duration-150 hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              Try Again
+              Try again
             </button>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="inline-flex items-center gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg transition-colors duration-150 hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              className="inline-flex min-h-9 items-center gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg transition-colors duration-150 hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
-              Reload Page
+              Reload page
             </button>
             <a
               href="/"
-              className="inline-flex items-center gap-2 rounded-[var(--radius-md)] border border-border px-3.5 py-2 text-sm font-medium text-fg-secondary transition-colors duration-150 hover:border-border-strong hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              className="inline-flex min-h-9 items-center gap-2 rounded-[var(--radius-md)] border border-border px-3.5 py-2 text-sm font-medium text-fg-secondary transition-colors duration-150 hover:border-border-strong hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               <Home className="h-4 w-4" aria-hidden="true" />
-              Projects Dashboard
+              Projects
             </a>
           </div>
         </div>

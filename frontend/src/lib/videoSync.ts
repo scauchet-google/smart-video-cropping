@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import type {
   FramingMode,
+  ManualCropKeyframe,
   NormalizedBox,
   PreviewPathPoint,
   ShotDecision,
@@ -8,6 +9,7 @@ import type {
   Track,
   TrackFrame,
 } from "@/api/schemas";
+import { formatTrackLabel } from "@/lib/labels";
 
 export interface ContainedRect {
   offsetX: number;
@@ -24,7 +26,48 @@ export interface ClampedManualCrop {
   hNorm: number;
 }
 
+export interface InterpolatedKeyframe {
+  cx: number;
+  cy: number;
+  zoom: number;
+}
+
+export interface ManualKeyframeEditPatch {
+  cx?: number;
+  cy?: number;
+  zoom?: number;
+}
+
+export const KEYFRAME_SNAP_TOLERANCE_SEC = 0.05;
+
 const FULL_FRAME: NormalizedBox = { x_min: 0, y_min: 0, x_max: 1, y_max: 1 };
+
+/** Returns the center of the active picture rectangle (handles uneven letterbox/pillarbox bars). */
+export function activeRectCenter(activeRect: NormalizedBox = FULL_FRAME): {
+  cx: number;
+  cy: number;
+} {
+  return {
+    cx: (activeRect.x_min + activeRect.x_max) / 2,
+    cy: (activeRect.y_min + activeRect.y_max) / 2,
+  };
+}
+
+/** True ONLY when the AI explicitly marked this frame as an active speaker (legacy null/undefined -> false). */
+export function isTrackFrameSpeaking(frame: TrackFrame | null | undefined): boolean {
+  return frame?.active_speaker === true;
+}
+
+/** True ONLY when at least one frame on this track has active_speaker === true. */
+export function isTrackSpeaking(track: Track | null | undefined): boolean {
+  if (!track) return false;
+  return track.frames.some((frame) => frame.active_speaker === true);
+}
+
+/** True when normalized point (x, y) lies inside box. */
+export function isPointInNormalizedBox(x: number, y: number, box: NormalizedBox): boolean {
+  return x >= box.x_min && x <= box.x_max && y >= box.y_min && y <= box.y_max;
+}
 
 export function aspectRatioValue(aspect: TargetAspect): number {
   switch (aspect) {
@@ -219,6 +262,136 @@ export function clampManualCrop(
   return { cx: clampedCx, cy: clampedCy, zoom: safeZoom, wNorm, hNorm };
 }
 
+/** Linearly interpolates a segment's manual keyframes at timeSec (sorted chronologically). */
+export function interpolateManualKeyframe(
+  segment: ShotDecision,
+  timeSec: number,
+  fallback?: Partial<InterpolatedKeyframe>,
+): InterpolatedKeyframe {
+  const defaultCx = fallback?.cx ?? 0.5;
+  const defaultCy = fallback?.cy ?? 0.5;
+  const defaultZoom = fallback?.zoom ?? 1.0;
+
+  if (segment.manual_keyframes.length === 0) {
+    return { cx: defaultCx, cy: defaultCy, zoom: defaultZoom };
+  }
+
+  const kfs = [...segment.manual_keyframes].sort((a, b) => a.time_sec - b.time_sec);
+  if (kfs.length === 1 || timeSec <= kfs[0].time_sec) {
+    return { cx: kfs[0].cx, cy: kfs[0].cy, zoom: kfs[0].zoom };
+  }
+  const last = kfs[kfs.length - 1];
+  if (timeSec >= last.time_sec) {
+    return { cx: last.cx, cy: last.cy, zoom: last.zoom };
+  }
+
+  for (let i = 0; i < kfs.length - 1; i += 1) {
+    const a = kfs[i];
+    const b = kfs[i + 1];
+    if (timeSec >= a.time_sec && timeSec <= b.time_sec) {
+      const span = b.time_sec - a.time_sec;
+      const t = span > 0 ? (timeSec - a.time_sec) / span : 0;
+      return {
+        cx: a.cx + (b.cx - a.cx) * t,
+        cy: a.cy + (b.cy - a.cy) * t,
+        zoom: a.zoom + (b.zoom - a.zoom) * t,
+      };
+    }
+  }
+  return { cx: last.cx, cy: last.cy, zoom: last.zoom };
+}
+
+/**
+ * Finds the active keyframe index (in chronological order) at timeSec:
+ * - Single keyframe -> always returns 0 regardless of playhead.
+ * - Multiple keyframes -> returns nearest index within toleranceSec, or -1 if between keyframes.
+ */
+export function findActiveKeyframeIndex(
+  keyframes: readonly ManualCropKeyframe[],
+  timeSec: number,
+  toleranceSec = KEYFRAME_SNAP_TOLERANCE_SEC,
+): number {
+  if (keyframes.length === 0) return -1;
+  if (keyframes.length === 1) return 0;
+
+  const sorted = [...keyframes].sort((a, b) => a.time_sec - b.time_sec);
+  let bestIdx = -1;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const dist = Math.abs(sorted[i].time_sec - timeSec);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestDist <= toleranceSec ? bestIdx : -1;
+}
+
+/**
+ * Playhead-aware keyframe mutation following the 3-case rule for both drag and zoom edits:
+ * 1. 1 keyframe -> edit it wherever playhead is
+ * 2. playhead on a keyframe (within ~1 frame / 0.05s) -> edit that keyframe
+ * 3. playhead between keyframes -> insert a new keyframe at playhead seeded from visible state
+ */
+export function upsertManualKeyframeAtPlayhead(
+  segment: ShotDecision,
+  timeSec: number,
+  fps: number,
+  patch: ManualKeyframeEditPatch,
+  options?: {
+    fallback?: Partial<InterpolatedKeyframe>;
+    toleranceSec?: number;
+  },
+): ManualCropKeyframe[] {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const clampedTime = Math.min(segment.end_time, Math.max(segment.start_time, timeSec));
+  const frameIdx = Math.max(
+    segment.start_frame,
+    Math.min(segment.end_frame - 1, Math.round(clampedTime * safeFps)),
+  );
+  const tolerance = options?.toleranceSec ?? Math.max(KEYFRAME_SNAP_TOLERANCE_SEC, 1 / safeFps);
+
+  const sorted = [...segment.manual_keyframes].sort((a, b) => a.time_sec - b.time_sec);
+  if (sorted.length === 0) {
+    const base = interpolateManualKeyframe(segment, clampedTime, options?.fallback);
+    return [
+      {
+        frame_idx: segment.start_frame,
+        time_sec: Number(segment.start_time.toFixed(3)),
+        cx: patch.cx ?? base.cx,
+        cy: patch.cy ?? base.cy,
+        zoom: patch.zoom ?? base.zoom,
+      },
+    ];
+  }
+
+  const activeIdx = findActiveKeyframeIndex(sorted, clampedTime, tolerance);
+  if (activeIdx >= 0) {
+    return sorted.map((kf, idx) =>
+      idx === activeIdx
+        ? {
+            ...kf,
+            cx: patch.cx ?? kf.cx,
+            cy: patch.cy ?? kf.cy,
+            zoom: patch.zoom ?? kf.zoom,
+          }
+        : kf,
+    );
+  }
+
+  const visible = interpolateManualKeyframe(segment, clampedTime, options?.fallback);
+  const inserted: ManualCropKeyframe = {
+    frame_idx: frameIdx,
+    time_sec: Number(clampedTime.toFixed(3)),
+    cx: patch.cx ?? visible.cx,
+    cy: patch.cy ?? visible.cy,
+    zoom: patch.zoom ?? visible.zoom,
+  };
+  return [...sorted, inserted].sort((a, b) =>
+    a.time_sec !== b.time_sec ? a.time_sec - b.time_sec : a.frame_idx - b.frame_idx,
+  );
+}
+
 /** Resolves effective PreviewPathPoint for a segment at timeSec (synthesizes MANUAL_CROP / fallback when unsaved). */
 export function resolveSegmentPreviewPoint(
   segment: ShotDecision,
@@ -227,33 +400,22 @@ export function resolveSegmentPreviewPoint(
   videoAspectRatio: number,
   activeRect: NormalizedBox = FULL_FRAME,
 ): PreviewPathPoint {
+  const center = activeRectCenter(activeRect);
+
   if (segment.framing_mode === "MANUAL_CROP" && segment.manual_keyframes.length > 0) {
-    const kfs = [...segment.manual_keyframes].sort((a, b) => a.time_sec - b.time_sec);
-    let cx = kfs[0].cx;
-    let cy = kfs[0].cy;
-    let zoom = kfs[0].zoom;
-    if (kfs.length > 1 && timeSec > kfs[0].time_sec) {
-      const last = kfs[kfs.length - 1];
-      if (timeSec >= last.time_sec) {
-        cx = last.cx;
-        cy = last.cy;
-        zoom = last.zoom;
-      } else {
-        for (let i = 0; i < kfs.length - 1; i += 1) {
-          const a = kfs[i];
-          const b = kfs[i + 1];
-          if (timeSec >= a.time_sec && timeSec <= b.time_sec) {
-            const span = b.time_sec - a.time_sec;
-            const t = span > 0 ? (timeSec - a.time_sec) / span : 0;
-            cx = a.cx + (b.cx - a.cx) * t;
-            cy = a.cy + (b.cy - a.cy) * t;
-            zoom = a.zoom + (b.zoom - a.zoom) * t;
-            break;
-          }
-        }
-      }
-    }
-    const clamped = clampManualCrop(cx, cy, zoom, targetAspect, videoAspectRatio, activeRect);
+    const interpolated = interpolateManualKeyframe(segment, timeSec, {
+      cx: center.cx,
+      cy: center.cy,
+      zoom: 1.0,
+    });
+    const clamped = clampManualCrop(
+      interpolated.cx,
+      interpolated.cy,
+      interpolated.zoom,
+      targetAspect,
+      videoAspectRatio,
+      activeRect,
+    );
     return {
       frame_idx: segment.start_frame,
       time_sec: timeSec,
@@ -267,7 +429,14 @@ export function resolveSegmentPreviewPoint(
   const sampled = samplePreviewPath(segment.preview_path, timeSec);
   if (sampled) return sampled;
 
-  const fallback = clampManualCrop(0.5, 0.5, 1.0, targetAspect, videoAspectRatio, activeRect);
+  const fallback = clampManualCrop(
+    center.cx,
+    center.cy,
+    1.0,
+    targetAspect,
+    videoAspectRatio,
+    activeRect,
+  );
   return {
     frame_idx: segment.start_frame,
     time_sec: timeSec,
@@ -278,7 +447,7 @@ export function resolveSegmentPreviewPoint(
   };
 }
 
-function pointToNormalizedBox(pt: PreviewPathPoint): NormalizedBox {
+export function pointToNormalizedBox(pt: PreviewPathPoint): NormalizedBox {
   const halfW = pt.w_norm / 2;
   const halfH = pt.h_norm / 2;
   const xMin = Math.max(0, Math.min(1 - pt.w_norm, pt.cx - halfW));
@@ -411,7 +580,7 @@ export function drawSourceOverlay(
       ctx.lineWidth = isPrimary || isSecondary ? 2 : 1;
       ctx.strokeRect(px.x, px.y, px.w, px.h);
 
-      const labelText = `#${track.track_id} ${track.label}`;
+      const labelText = `#${track.track_id} ${formatTrackLabel(track.label)}`;
       ctx.font = '500 11px "Geist Mono", ui-monospace, monospace';
       const textWidth = ctx.measureText(labelText).width;
       const badgeW = textWidth + 10;
@@ -423,13 +592,13 @@ export function drawSourceOverlay(
       ctx.fillStyle = isPrimary || isSecondary ? "#08090a" : "#f7f8f8";
       ctx.fillText(labelText, px.x + 5, badgeY + 13);
 
-      const isSpeaking = (frame.speaking_score ?? 0) >= 0.55;
-      if (isSpeaking) {
-        const spkW = 32;
+      if (isTrackFrameSpeaking(frame)) {
+        const speakingText = "Speaking";
+        const spkW = ctx.measureText(speakingText).width + 10;
         ctx.fillStyle = "#f0bf00";
         ctx.fillRect(px.x + badgeW + 3, badgeY, spkW, badgeH);
         ctx.fillStyle = "#08090a";
-        ctx.fillText("SPK", px.x + badgeW + 8, badgeY + 13);
+        ctx.fillText(speakingText, px.x + badgeW + 8, badgeY + 13);
       }
       ctx.restore();
     }
@@ -533,7 +702,8 @@ export function drawPortraitPreview(
     const cropBox = pointToNormalizedBox(pt);
     drawCroppedVideoRegion(ctx, video, cropBox, 0, 0, canvasW, canvasH);
   } else {
-    const fallback = clampManualCrop(0.5, 0.5, 1, targetAspect, videoAr, activeRect);
+    const center = activeRectCenter(activeRect);
+    const fallback = clampManualCrop(center.cx, center.cy, 1, targetAspect, videoAr, activeRect);
     const box = pointToNormalizedBox({
       frame_idx: 0,
       time_sec: timeSec,

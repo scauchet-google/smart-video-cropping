@@ -7,6 +7,7 @@ from numpy.typing import NDArray
 from scipy.signal import butter, sosfiltfilt
 
 from app.models.contracts import (
+    EdlShotPatch,
     FramingMode,
     FramingPlan,
     MediaManifest,
@@ -22,6 +23,9 @@ from app.models.contracts import (
     TrackKind,
     TrackRegistry,
 )
+
+SUBJECT_CLIPPED_REASON: str = "subject_clipped"
+DEFAULT_SUBJECT_CLIPPED_THRESHOLD: float = 0.70
 
 
 @dataclass(frozen=True)
@@ -291,7 +295,7 @@ def _center_to_box(
 
 
 def _solve_speaker_cut_partitions(
-    decision: ShotDecision,
+    decision: ShotDecision | EdlShotPatch,
     tracks: list[Track],
     active: NormalizedBox,
     fps: float,
@@ -389,7 +393,7 @@ def _solve_speaker_cut_partitions(
 
 def solve_shot_camera(
     shot: ShotSegment,
-    decision: ShotDecision,
+    decision: ShotDecision | EdlShotPatch,
     tracks: list[Track],
     profile: MediaProfile,
     smoothing: SmoothingPreset = SmoothingPreset.CINEMATIC,
@@ -700,3 +704,133 @@ def solve_framing_plan(
         prev_shot = shot
 
     return plan.model_copy(update={"segments": solved_segments})
+
+
+def _average_visible_width_fraction(
+    decision: ShotDecision,
+    shot_tracks: list[Track],
+    tracks_by_id: dict[int, Track],
+    active: NormalizedBox,
+    fps: float,
+) -> float | None:
+    """Compute average share of the tracked subject box width visible inside the crop."""
+    if (
+        decision.framing_mode not in (FramingMode.TRACK_SUBJECT, FramingMode.SPEAKER_CUT)
+        or not decision.preview_path
+    ):
+        return None
+
+    if decision.framing_mode == FramingMode.SPEAKER_CUT:
+        partitions = _solve_speaker_cut_partitions(decision, shot_tracks, active, fps)
+    else:
+        primary_track = (
+            tracks_by_id.get(decision.primary_track_id)
+            if decision.primary_track_id is not None
+            else None
+        )
+        partitions = [(decision.start_frame, decision.end_frame, primary_track)]
+
+    frac_chunks: list[NDArray[np.float64]] = []
+    for part_sf, part_ef, part_track in partitions:
+        if part_track is None or not part_track.frames:
+            continue
+        part_points = [pt for pt in decision.preview_path if part_sf <= pt.frame_idx < part_ef]
+        if not part_points:
+            continue
+
+        sorted_frames = sorted(part_track.frames, key=lambda f: f.frame_idx)
+        in_seg = [f for f in sorted_frames if part_sf <= f.frame_idx < part_ef]
+        sample_frames = in_seg if in_seg else sorted_frames
+
+        key_idx = np.array([f.frame_idx for f in sample_frames], dtype=np.float64)
+        key_xmin = np.array([f.bbox.x_min for f in sample_frames], dtype=np.float64)
+        key_xmax = np.array([f.bbox.x_max for f in sample_frames], dtype=np.float64)
+
+        pts_idx = np.array([pt.frame_idx for pt in part_points], dtype=np.float64)
+        crop_lo = np.array([pt.cx - 0.5 * pt.w_norm for pt in part_points], dtype=np.float64)
+        crop_hi = np.array([pt.cx + 0.5 * pt.w_norm for pt in part_points], dtype=np.float64)
+
+        bx_min = np.interp(pts_idx, key_idx, key_xmin)
+        bx_max = np.interp(pts_idx, key_idx, key_xmax)
+        box_w = bx_max - bx_min
+        valid = box_w > 1e-6
+        if not bool(np.any(valid)):
+            continue
+
+        overlap = np.maximum(
+            0.0,
+            np.minimum(bx_max[valid], crop_hi[valid]) - np.maximum(bx_min[valid], crop_lo[valid]),
+        )
+        frac_chunks.append(np.asarray(overlap / box_w[valid], dtype=np.float64))
+
+    if not frac_chunks:
+        return None
+    all_fracs = np.concatenate(frac_chunks)
+    if all_fracs.size == 0:
+        return None
+    return float(np.mean(all_fracs))
+
+
+def apply_subject_clipping_flags(
+    plan: FramingPlan,
+    registry: TrackRegistry,
+    manifest: MediaManifest,
+    *,
+    threshold: float = DEFAULT_SUBJECT_CLIPPED_THRESHOLD,
+    clear_if_resolved: bool = False,
+) -> FramingPlan:
+    """Flag tracked shots whose solved crop hides too much of the subject width.
+
+    When ``clear_if_resolved`` is True, removes ``"subject_clipped"`` from shots that are
+    no longer clipped (including shots switched to non-tracked framing modes). Preserves
+    ``needs_review`` when ``reviewed`` is True so review-queue progress totals survive.
+    """
+    shots_by_id = {shot.shot_id: shot for shot in manifest.shots}
+    tracks_by_id = {track.track_id: track for track in registry.tracks}
+    tracks_by_shot: dict[str, list[Track]] = {}
+    for track in registry.tracks:
+        tracks_by_shot.setdefault(track.shot_id, []).append(track)
+
+    fps = manifest.media.target_fps
+    default_active = manifest.media.global_active_rect
+
+    updated_segments: list[ShotDecision] = []
+    for decision in plan.segments:
+        shot = shots_by_id.get(decision.shot_id)
+        active = shot.active_rect if shot is not None else default_active
+        shot_tracks = tracks_by_shot.get(decision.shot_id, registry.tracks)
+
+        avg_visible = _average_visible_width_fraction(
+            decision, shot_tracks, tracks_by_id, active, fps
+        )
+        is_clipped = avg_visible is not None and avg_visible < threshold
+
+        if is_clipped:
+            reasons = list(decision.review_reasons)
+            if SUBJECT_CLIPPED_REASON not in reasons:
+                reasons.append(SUBJECT_CLIPPED_REASON)
+            updated_segments.append(
+                decision.model_copy(
+                    update={
+                        "needs_review": True,
+                        "review_reasons": reasons,
+                    }
+                )
+            )
+        elif clear_if_resolved and SUBJECT_CLIPPED_REASON in decision.review_reasons:
+            new_reasons = [r for r in decision.review_reasons if r != SUBJECT_CLIPPED_REASON]
+            next_needs_review = (
+                decision.needs_review if (decision.reviewed or new_reasons) else False
+            )
+            updated_segments.append(
+                decision.model_copy(
+                    update={
+                        "needs_review": next_needs_review,
+                        "review_reasons": new_reasons,
+                    }
+                )
+            )
+        else:
+            updated_segments.append(decision)
+
+    return plan.model_copy(update={"segments": updated_segments})

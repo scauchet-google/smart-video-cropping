@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     enable_content_layers: bool = True
     enable_fast_track_refinement: bool = True
     fast_track_motion_threshold: float = 5.0
+    subject_clipped_threshold: float = 0.70
 
     @field_validator("allowed_origins")
     @classmethod

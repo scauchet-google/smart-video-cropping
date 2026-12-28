@@ -14,7 +14,7 @@ import {
 import { cn } from "@/lib/utils";
 import { formatTimecode } from "@/lib/videoSync";
 
-const PLAYBACK_RATES = [0.5, 1, 2] as const;
+const PLAYBACK_RATES = [0.5, 1, 1.5, 2] as const;
 
 export interface TransportBarProps {
   isPlaying: boolean;
@@ -62,9 +62,14 @@ export function TransportBar({
   onToggleTracks,
 }: TransportBarProps) {
   const safeDuration = duration > 0 ? duration : 1;
+  const displayRates: number[] = PLAYBACK_RATES.includes(
+    playbackRate as (typeof PLAYBACK_RATES)[number],
+  )
+    ? [...PLAYBACK_RATES]
+    : [...PLAYBACK_RATES, playbackRate].sort((a, b) => a - b);
 
   return (
-    <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface px-3 py-2 shrink-0">
+    <div className="flex flex-wrap items-center gap-2 border-t border-border bg-surface px-3 py-1.5 shrink-0">
       {/* Playback Controls */}
       <div className="flex items-center gap-1">
         <button
@@ -72,7 +77,7 @@ export function TransportBar({
           onClick={() => onStepShot(-1)}
           aria-label="Previous shot"
           title="Previous shot (Up)"
-          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+          className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         >
           <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
@@ -80,8 +85,8 @@ export function TransportBar({
           type="button"
           onClick={() => onStepFrame(-1)}
           aria-label="Previous frame"
-          title="Previous frame (Left)"
-          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+          title="Previous frame (Left · J steps back)"
+          className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -89,8 +94,8 @@ export function TransportBar({
           type="button"
           onClick={onTogglePlay}
           aria-label={isPlaying ? "Pause" : "Play"}
-          title="Play / Pause (Space)"
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-accent"
+          title={isPlaying ? "Pause (Space / K)" : "Play (Space / L)"}
+          className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-accent"
         >
           {isPlaying ? (
             <Pause className="h-3.5 w-3.5" aria-hidden="true" />
@@ -103,7 +108,7 @@ export function TransportBar({
           onClick={() => onStepFrame(1)}
           aria-label="Next frame"
           title="Next frame (Right)"
-          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+          className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         >
           <ChevronRight className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -112,14 +117,14 @@ export function TransportBar({
           onClick={() => onStepShot(1)}
           aria-label="Next shot"
           title="Next shot (Down)"
-          className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
+          className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md text-fg-secondary hover:bg-surface-elevated hover:text-fg focus-visible:outline-2 focus-visible:outline-accent"
         >
           <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
 
       {/* Timecode & Native Scrubber */}
-      <div className="flex flex-1 items-center gap-2.5 min-w-[180px]">
+      <div className="flex flex-1 items-center gap-2 min-w-[140px]">
         <span className="font-mono text-xs tabular-nums text-fg shrink-0">
           {formatTimecode(currentTime)}
         </span>
@@ -132,30 +137,41 @@ export function TransportBar({
           aria-label="Video timeline position"
           aria-valuetext={`${formatTimecode(currentTime)} of ${formatTimecode(duration)}`}
           onChange={(e) => onSeek(Number.parseFloat(e.target.value))}
-          className="flex-1 h-1.5"
+          className="flex-1 h-2"
         />
         <span className="font-mono text-xs tabular-nums text-fg-muted shrink-0">
           {formatTimecode(duration)}
         </span>
       </div>
 
-      {/* Speed Selector */}
-      <fieldset className="flex items-center rounded-md border border-border-strong bg-bg p-0.5 m-0">
+      {/* Speed Selector (reflects J/K/L shuttle speeds) */}
+      <fieldset
+        title="Playback speed (J back · K pause · L faster)"
+        className="flex items-center rounded-md border border-border-strong bg-bg p-0.5 m-0"
+      >
         <legend className="sr-only">Playback speed</legend>
-        {PLAYBACK_RATES.map((rate) => (
-          <button
-            key={rate}
-            type="button"
-            onClick={() => onRateChange(rate)}
-            aria-pressed={playbackRate === rate}
-            className={cn(
-              "rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
-              playbackRate === rate ? "bg-surface-elevated text-fg" : "text-fg-muted hover:text-fg",
-            )}
-          >
-            {rate}x
-          </button>
-        ))}
+        {displayRates.map((rate) => {
+          const isActive = playbackRate === rate;
+          const isBoosted = isActive && rate > 1;
+          return (
+            <button
+              key={rate}
+              type="button"
+              onClick={() => onRateChange(rate)}
+              aria-pressed={isActive}
+              className={cn(
+                "inline-flex h-7 min-h-7 items-center justify-center rounded px-2 font-mono text-xs tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+                isBoosted
+                  ? "bg-accent/25 text-fg font-medium"
+                  : isActive
+                    ? "bg-surface-elevated text-fg"
+                    : "text-fg-muted hover:text-fg",
+              )}
+            >
+              {rate}x
+            </button>
+          );
+        })}
       </fieldset>
 
       {/* Audio Mute & Native Volume Slider */}
@@ -167,7 +183,7 @@ export function TransportBar({
           aria-label={!hasAudio ? "No audio track" : muted ? "Unmute audio" : "Mute audio"}
           title={!hasAudio ? "No audio track" : muted ? "Unmute (M)" : "Mute (M)"}
           className={cn(
-            "rounded-md p-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+            "inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-accent",
             !hasAudio
               ? "text-fg-subtle cursor-not-allowed"
               : muted
@@ -190,7 +206,7 @@ export function TransportBar({
           value={!hasAudio || muted ? 0 : volume}
           aria-label="Audio volume"
           onChange={(e) => onVolumeChange(Number.parseFloat(e.target.value))}
-          className="w-16 h-1.5 disabled:opacity-40"
+          className="w-14 h-2 disabled:opacity-40"
         />
       </div>
 
@@ -202,43 +218,43 @@ export function TransportBar({
           aria-pressed={loopShot}
           title="Loop active shot"
           className={cn(
-            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            "inline-flex h-7 min-h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent",
             loopShot
               ? "border-accent bg-accent/15 text-fg"
               : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
           )}
         >
-          <Repeat className="h-3 w-3" aria-hidden="true" />
+          <Repeat className="h-3.5 w-3.5" aria-hidden="true" />
           Loop
         </button>
         <button
           type="button"
           onClick={onToggleSafeZones}
           aria-pressed={showSafeZones}
-          title="Toggle TikTok / Reels / Shorts safe-zone guides"
+          title="Show social app safe-zone guides"
           className={cn(
-            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            "inline-flex h-7 min-h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent",
             showSafeZones
               ? "border-status-warning/60 bg-status-warning/15 text-status-warning"
               : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
           )}
         >
-          <Shield className="h-3 w-3" aria-hidden="true" />
-          Safe Zones
+          <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+          Safe zones
         </button>
         <button
           type="button"
           onClick={onToggleTracks}
           aria-pressed={showTracks}
-          title="Toggle detected subject tracks overlay"
+          title="Show detected subject boxes"
           className={cn(
-            "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+            "inline-flex h-7 min-h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent",
             showTracks
               ? "border-track-primary/60 bg-track-primary/15 text-track-primary"
               : "border-border-strong bg-surface-elevated text-fg-muted hover:text-fg",
           )}
         >
-          <Eye className="h-3 w-3" aria-hidden="true" />
+          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
           Tracks
         </button>
       </div>

@@ -14,20 +14,43 @@ import {
   listDemos,
   listJobs,
   retryJob,
+  solveEdlShot,
   triggerRender,
   updateEdl,
 } from "@/api/client";
 import {
+  CodecSummarySchema,
   CreateJobResponseSchema,
   DownloadResponseSchema,
   EdlResponseSchema,
+  EdlSolveResponseSchema,
   EdlUpdateRequestSchema,
+  IsoDateTimeSchema,
   JobDetailSchema,
   JobEventPayloadSchema,
   NormalizedBoxSchema,
+  normalizeUtcIsoDateTime,
+  RenderRunSummarySchema,
   type ShotDecision,
+  TrackFrameSchema,
   toEdlShotPatch,
 } from "@/api/schemas";
+import {
+  CONTENT_PRESET_LABELS,
+  FRAMING_MODE_LABELS,
+  formatConnectionState,
+  formatEventMessage,
+  formatExportDetails,
+  formatFriendlyError,
+  formatReviewReason,
+  formatShotTitle,
+  formatStageLabel,
+  formatTrackLabel,
+  getDefaultSmoothingForPreset,
+  getJobPrimaryActionLabel,
+  JOB_STATUS_LABELS,
+  SMOOTHING_PRESET_LABELS,
+} from "@/lib/labels";
 
 const NOW_ISO = "2026-12-22T20:15:00.123456+00:00";
 
@@ -121,6 +144,7 @@ function makeSampleEdlResponse(version = 1) {
             gaze_dir_x: 0.1,
             lip_activity: 0.8,
             speaking_score: 0.85,
+            active_speaker: true,
           },
         ],
       },
@@ -129,6 +153,19 @@ function makeSampleEdlResponse(version = 1) {
     signed_source_url: "https://storage.googleapis.com/fsa-smart-crop/raw/t/job-123/source.mp4",
     signed_thumbnails: {
       shot_0001: "https://storage.googleapis.com/fsa-smart-crop/artifacts/job-123/thumb_1.jpg",
+    },
+    thumbnail_sheets: [
+      {
+        sheet_index: 0,
+        url: "/api/v1/local-storage/objects/contact_sheet_0.jpg",
+        columns: 10,
+        rows: 10,
+        tile_width: 160,
+        tile_height: 90,
+      },
+    ],
+    shot_thumbnail_tiles: {
+      shot_0001: { sheet_index: 0, col: 0, row: 0 },
     },
     expires_at: NOW_ISO,
   };
@@ -144,7 +181,7 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
-describe("Zod schemas (backend contract parity & safety)", () => {
+describe("Zod schemas (backend contract parity, UTC normalization, contact sheets & active_speaker)", () => {
   it("validates NormalizedBox ordering and rejects inverted coordinates", () => {
     expect(
       NormalizedBoxSchema.safeParse({ x_min: 0.1, y_min: 0.2, x_max: 0.8, y_max: 0.9 }).success,
@@ -157,7 +194,7 @@ describe("Zod schemas (backend contract parity & safety)", () => {
     ).toBe(false);
   });
 
-  it("blocks unsafe URL schemes (javascript:, gs:, data:) in media URL fields", () => {
+  it("blocks unsafe URL schemes (javascript:, gs:, data:) in media URL and contact sheet fields", () => {
     for (const badUrl of [
       "javascript:alert(1)",
       "gs://fsa-smart-crop/secret.mp4",
@@ -171,6 +208,14 @@ describe("Zod schemas (backend contract parity & safety)", () => {
         expires_at: NOW_ISO,
       });
       expect(parsed.success).toBe(false);
+
+      const badSheetEdl = EdlResponseSchema.safeParse({
+        ...makeSampleEdlResponse(1),
+        thumbnail_sheets: [
+          { sheet_index: 0, url: badUrl, columns: 10, rows: 10, tile_width: 160, tile_height: 90 },
+        ],
+      });
+      expect(badSheetEdl.success).toBe(false);
     }
 
     const relativeOk = DownloadResponseSchema.safeParse({
@@ -183,11 +228,24 @@ describe("Zod schemas (backend contract parity & safety)", () => {
     expect(relativeOk.success).toBe(true);
   });
 
-  it("accepts UTC Z, +00:00 offset, and local ISO datetime formats from FastAPI", () => {
+  it("normalizes naive ISO datetimes as UTC Z while preserving explicit offsets (Item 17)", () => {
+    expect(normalizeUtcIsoDateTime("2026-12-22T20:15:00")).toBe("2026-12-22T20:15:00Z");
+    expect(normalizeUtcIsoDateTime("2026-12-22T20:15:00.123456")).toBe(
+      "2026-12-22T20:15:00.123456Z",
+    );
+    expect(normalizeUtcIsoDateTime("2026-12-22 20:15:00")).toBe("2026-12-22T20:15:00Z");
+    expect(normalizeUtcIsoDateTime("2026-12-22T20:15:00+02:00")).toBe("2026-12-22T20:15:00+02:00");
+    expect(normalizeUtcIsoDateTime("2026-12-22T20:15:00Z")).toBe("2026-12-22T20:15:00Z");
+
+    const naiveParsed = IsoDateTimeSchema.parse("2026-12-22T20:15:00");
+    expect(naiveParsed).toBe("2026-12-22T20:15:00Z");
+    expect(Date.parse(naiveParsed)).toBe(Date.UTC(2026, 11, 22, 20, 15, 0));
+
     for (const ts of [
       "2026-12-22T20:15:00Z",
       "2026-12-22T20:15:00.123456+00:00",
       "2026-12-22T20:15:00",
+      "2026-12-22T20:15:00.500",
     ]) {
       const res = JobEventPayloadSchema.safeParse({
         seq: 1,
@@ -200,7 +258,83 @@ describe("Zod schemas (backend contract parity & safety)", () => {
         created_at: ts,
       });
       expect(res.success).toBe(true);
+      if (res.success) {
+        expect(
+          res.data.created_at.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(res.data.created_at),
+        ).toBe(true);
+      }
     }
+
+    expect(IsoDateTimeSchema.safeParse("not-a-timestamp").success).toBe(false);
+  });
+
+  it("validates TrackFrame active_speaker optional/nullable strictness (Item 11)", () => {
+    const baseFrame = {
+      frame_idx: 10,
+      time_sec: 0.4,
+      bbox: { x_min: 0.1, y_min: 0.1, x_max: 0.4, y_max: 0.5 },
+      speaking_score: 0.8,
+    };
+
+    const legacy = TrackFrameSchema.parse(baseFrame);
+    expect(legacy.active_speaker).toBeUndefined();
+
+    const explicitlyFalse = TrackFrameSchema.parse({ ...baseFrame, active_speaker: false });
+    expect(explicitlyFalse.active_speaker).toBe(false);
+
+    const explicitlyNull = TrackFrameSchema.parse({ ...baseFrame, active_speaker: null });
+    expect(explicitlyNull.active_speaker).toBeNull();
+
+    const explicitlyTrue = TrackFrameSchema.parse({ ...baseFrame, active_speaker: true });
+    expect(explicitlyTrue.active_speaker).toBe(true);
+
+    expect(TrackFrameSchema.safeParse({ ...baseFrame, active_speaker: "yes" }).success).toBe(false);
+  });
+
+  it("parses contact sheets and defaults thumbnail_sheets / shot_thumbnail_tiles when omitted (Item 7)", () => {
+    const withSheets = EdlResponseSchema.parse(makeSampleEdlResponse(1));
+    expect(withSheets.thumbnail_sheets).toHaveLength(1);
+    expect(withSheets.thumbnail_sheets[0].columns).toBe(10);
+    expect(withSheets.shot_thumbnail_tiles.shot_0001).toEqual({ sheet_index: 0, col: 0, row: 0 });
+
+    const {
+      thumbnail_sheets: _s,
+      shot_thumbnail_tiles: _t,
+      ...legacyPayload
+    } = makeSampleEdlResponse(1);
+    const parsedLegacy = EdlResponseSchema.parse(legacyPayload);
+    expect(parsedLegacy.thumbnail_sheets).toEqual([]);
+    expect(parsedLegacy.shot_thumbnail_tiles).toEqual({});
+  });
+
+  it("parses export codec_summary fields on RenderRunSummary and DownloadResponse (Item 17)", () => {
+    const codec = CodecSummarySchema.parse({
+      video: "h264",
+      audio: "aac",
+      width: 1080,
+      height: 1920,
+      color_space: "bt709",
+      color_primaries: "bt709",
+      faststart: true,
+    });
+    expect(codec.width).toBe(1080);
+    expect(codec.height).toBe(1920);
+    expect(codec.video).toBe("h264");
+    expect(codec.audio).toBe("aac");
+    expect(codec.color_space).toBe("bt709");
+
+    const run = RenderRunSummarySchema.parse({
+      id: "run-1",
+      edl_version: 2,
+      target_aspect: "9:16",
+      smoothing_preset: "CINEMATIC",
+      status: "COMPLETED",
+      output_bytes: 34_078_720,
+      codec_summary: codec,
+      created_at: "2026-12-22T20:15:00",
+    });
+    expect(run.created_at).toBe("2026-12-22T20:15:00Z");
+    expect(run.codec_summary.width).toBe(1080);
   });
 
   it("toEdlShotPatch strips read-only ShotDecision metadata cleanly", () => {
@@ -220,7 +354,7 @@ describe("Zod schemas (backend contract parity & safety)", () => {
     ).toBe(true);
   });
 
-  it("validates CreateJobResponse, JobDetail, and EdlResponse contracts", () => {
+  it("validates CreateJobResponse, JobDetail, EdlSolveResponse, and EdlResponse contracts", () => {
     expect(
       CreateJobResponseSchema.safeParse({
         job_id: "job-1",
@@ -231,6 +365,12 @@ describe("Zod schemas (backend contract parity & safety)", () => {
       }).success,
     ).toBe(true);
     expect(EdlResponseSchema.safeParse(makeSampleEdlResponse(1)).success).toBe(true);
+    expect(
+      EdlSolveResponseSchema.safeParse({
+        segment_id: "seg_0001",
+        preview_path: [{ frame_idx: 0, time_sec: 0, cx: 0.5, cy: 0.5, w_norm: 0.3164, h_norm: 1 }],
+      }).success,
+    ).toBe(true);
     expect(
       JobDetailSchema.safeParse({
         job_id: "job-1",
@@ -250,7 +390,108 @@ describe("Zod schemas (backend contract parity & safety)", () => {
   });
 });
 
-describe("API client (relative URLs, headers, ETag, Idempotency-Key, error handling)", () => {
+describe("Editor labels & formatting (lib/labels.ts — Items 14, 15, 17)", () => {
+  it("provides clean editor labels with zero forbidden internal jargon", () => {
+    expect(FRAMING_MODE_LABELS).toEqual({
+      TRACK_SUBJECT: "Track subject",
+      SPEAKER_CUT: "Follow speaker",
+      SPLIT_SCREEN_2UP: "Split screen",
+      FIT_WIDTH_BLUR_PAD: "Full width",
+      STATIC_CENTER: "Center",
+      MANUAL_CROP: "Manual crop",
+    });
+    expect(SMOOTHING_PRESET_LABELS).toEqual({
+      LOCKED: "Still",
+      CINEMATIC: "Smooth",
+      RESPONSIVE: "Fast",
+    });
+    expect(CONTENT_PRESET_LABELS).toEqual({
+      AUTO_DIRECTOR: "Auto",
+      SPEAKER_INTERVIEW: "People talking",
+      SPORTS_ACTION: "Sports or action",
+      SCREEN_DEMO: "Screen or slides",
+    });
+    expect(JOB_STATUS_LABELS.AWAITING_AUDIT).toBe("Needs review");
+    expect(getJobPrimaryActionLabel("AWAITING_AUDIT")).toBe("Review");
+
+    expect(formatStageLabel("STAGE0_PROBE")).toBe("Finding shots");
+    expect(formatStageLabel("STAGE2_DIRECTOR")).toBe("Choosing framing");
+    expect(formatStageLabel("STAGE3_SOLVING")).toBe("Smoothing camera");
+
+    expect(formatConnectionState("open")).toBeNull();
+    expect(formatConnectionState("polling")).toBeNull();
+    expect(formatConnectionState("closed")).toBeNull();
+    expect(formatConnectionState("reconnecting")).toBe("Reconnecting");
+
+    expect(formatEventMessage("Ready for HITL audit")).toBe("Ready for review");
+    expect(formatEventMessage("Render started over Air Gap.")).toBe("Render started");
+
+    const allUiStrings = [
+      ...Object.values(FRAMING_MODE_LABELS),
+      ...Object.values(SMOOTHING_PRESET_LABELS),
+      ...Object.values(CONTENT_PRESET_LABELS),
+      ...Object.values(JOB_STATUS_LABELS),
+    ];
+    for (const label of allUiStrings) {
+      expect(label).not.toMatch(/\b(EDL|Air Gap|SSE|HITL)\b/i);
+      expect(label).not.toContain("_");
+    }
+  });
+
+  it("maps review reason codes, shot titles, track labels, preset defaults, errors, and export details", () => {
+    expect(formatReviewReason("director_flagged_review")).toBe("The AI is unsure about this shot");
+    expect(formatReviewReason("subject_clipped")).toBe("The crop cuts the subject");
+    expect(formatReviewReason("downgraded_split_missing_secondary")).toBe(
+      "Only one person found for the split",
+    );
+    expect(formatReviewReason("downgraded_split_insufficient_separation")).toBe(
+      "The two people are too close to split",
+    );
+    expect(formatReviewReason("downgraded_speaker_cut_single_track")).toBe(
+      "Only one speaker found",
+    );
+    expect(formatReviewReason("deterministic_fallback:quota")).toBe(
+      "The AI could not frame this shot. A default was used",
+    );
+    expect(formatReviewReason("unknown_future_code")).toBe("Check this shot");
+
+    expect(formatShotTitle("shot_0009")).toBe("Shot 9");
+    expect(formatShotTitle("seg_0012_s300")).toBe("Shot 12");
+    expect(formatShotTitle("custom", 3)).toBe("Shot 4");
+
+    expect(formatTrackLabel("father_and_daughter_watching_tv")).toBe(
+      "Father and daughter watching TV",
+    );
+    expect(formatTrackLabel("ai_ui_presenter")).toBe("AI UI presenter");
+
+    expect(getDefaultSmoothingForPreset("AUTO_DIRECTOR")).toBe("CINEMATIC");
+    expect(getDefaultSmoothingForPreset("SPEAKER_INTERVIEW")).toBe("LOCKED");
+    expect(getDefaultSmoothingForPreset("SCREEN_DEMO")).toBe("LOCKED");
+    expect(getDefaultSmoothingForPreset("SPORTS_ACTION")).toBe("RESPONSIVE");
+
+    const busyErr = formatFriendlyError({
+      code: "RESOURCE_EXHAUSTED",
+      stage: "STAGE2_DIRECTOR",
+      message: "429 quota exceeded",
+    });
+    expect(busyErr.summary).not.toContain("RESOURCE_EXHAUSTED");
+    expect(busyErr.reassurance).toContain("safe");
+    expect(busyErr.action.length).toBeGreaterThan(0);
+    expect(busyErr.details).toContain("RESOURCE_EXHAUSTED");
+
+    expect(
+      formatExportDetails({ width: 1080, height: 1920, video: "h264", audio: "aac" }, 34_078_720),
+    ).toBe("1080×1920 · H.264 · AAC · 32.5 MB");
+    expect(
+      formatExportDetails(
+        { width: 1080, height: 1920, video: "h264", audio: "aac", color_primaries: "bt709" },
+        34_078_720,
+      ),
+    ).toBe("1080×1920 · H.264 · AAC · BT.709 · 32.5 MB");
+  });
+});
+
+describe("API client (relative URLs, headers, ETag, solveEdlShot, Idempotency-Key, error handling)", () => {
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
@@ -277,6 +518,37 @@ describe("API client (relative URLs, headers, ETag, Idempotency-Key, error handl
 
     fetchMock.mockRejectedValueOnce(new TypeError("network down"));
     expect(await checkHealth()).toEqual({ status: "offline" });
+  });
+
+  it("calls POST /api/v1/jobs/{jobId}/edl/solve with AbortSignal and validates preview_path (Item 2B)", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        segment_id: "seg_0001",
+        preview_path: [
+          { frame_idx: 0, time_sec: 0, cx: 0.42, cy: 0.5, w_norm: 0.3164, h_norm: 1 },
+          { frame_idx: 47, time_sec: 1.958, cx: 0.45, cy: 0.5, w_norm: 0.3164, h_norm: 1 },
+        ],
+      }),
+    );
+
+    const controller = new AbortController();
+    const res = await solveEdlShot(
+      "job-123",
+      {
+        target_aspect: "9:16",
+        segment: toEdlShotPatch(makeSampleSegment({ smoothing_preset: "LOCKED" })),
+      },
+      controller.signal,
+    );
+
+    expect(res.segment_id).toBe("seg_0001");
+    expect(res.preview_path).toHaveLength(2);
+    expect(res.preview_path[0].cx).toBeCloseTo(0.42, 4);
+
+    const [calledUrl, calledInit] = fetchMock.mock.calls[0];
+    expect(calledUrl).toBe("/api/v1/jobs/job-123/edl/solve");
+    expect((calledInit as RequestInit).method).toBe("POST");
+    expect((calledInit as RequestInit).signal).toBe(controller.signal);
   });
 
   it("calls listDemos, listJobs (with query params), getJob, createJob, and completeUpload", async () => {
@@ -401,12 +673,13 @@ describe("API client (relative URLs, headers, ETag, Idempotency-Key, error handl
         download_url: "https://storage.googleapis.com/dl.mp4",
         filename: "clip_9x16_v2.mp4",
         bytes: 4096,
-        codec_summary: { video: "h264" },
+        codec_summary: { video: "h264", audio: "aac", width: 1080, height: 1920 },
         expires_at: NOW_ISO,
       }),
     );
     const dl = await getDownload("job-123", { renderRunId: "run-1" });
     expect(dl.filename).toBe("clip_9x16_v2.mp4");
+    expect(dl.codec_summary.width).toBe(1080);
     expect(String(fetchMock.mock.calls[3][0])).toContain("render_run_id=run-1");
 
     fetchMock.mockResolvedValueOnce(

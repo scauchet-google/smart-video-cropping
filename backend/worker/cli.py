@@ -10,11 +10,13 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import google.cloud.storage as storage
 
 from app.core.config import Settings, get_settings
 from app.models.contracts import (
+    ContactSheetSpec,
     ContentPreset,
     FramingPlan,
     MediaManifest,
@@ -236,10 +238,62 @@ def _write_json_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _build_export_codec_summary(
+    out_path: Path,
+    manifest: MediaManifest,
+    *,
+    fallback_width: int | None = None,
+    fallback_height: int | None = None,
+) -> dict[str, Any]:
+    """Build export codec metadata from ffprobe on the rendered output when available."""
+    if out_path.is_file():
+        try:
+            from worker.stages import stage0_probe
+
+            probe_fn = getattr(stage0_probe, "probe_media", None)
+            if callable(probe_fn):
+                probed = probe_fn(out_path)
+                summary: dict[str, Any] = {
+                    "video": probed.source_codec,
+                    "audio": (
+                        probed.audio_codec if probed.has_audio and probed.audio_codec else "none"
+                    ),
+                    "width": probed.display_width,
+                    "height": probed.display_height,
+                    "faststart": True,
+                }
+                if probed.color_primaries and probed.color_primaries.lower() != "unknown":
+                    summary["color_primaries"] = probed.color_primaries
+                if probed.color_space and probed.color_space.lower() != "unknown":
+                    summary["color_space"] = probed.color_space
+                return summary
+        except Exception:
+            logger.debug(
+                "Unable to ffprobe rendered output %s; using fallback codec summary.",
+                out_path.name,
+                exc_info=True,
+            )
+
+    fallback: dict[str, Any] = {
+        "video": "h264",
+        "audio": "aac" if manifest.media.has_audio else "none",
+        "faststart": True,
+    }
+    if fallback_width is not None:
+        fallback["width"] = fallback_width
+    if fallback_height is not None:
+        fallback["height"] = fallback_height
+    return fallback
+
+
 def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
     from worker.stages.stage0_probe import run_stage0
     from worker.stages.stage2_video_director import run_gemini_video_director_with_metrics
-    from worker.stages.stage3_camera import solve_framing_plan
+    from worker.stages.stage3_camera import (
+        DEFAULT_SUBJECT_CLIPPED_THRESHOLD,
+        apply_subject_clipping_flags,
+        solve_framing_plan,
+    )
     from worker.stages.stage4_compositor import concat_and_mux_audio, render_video
 
     input_path = _validate_local_input(args.input)
@@ -297,6 +351,15 @@ def _cmd_run_local(args: argparse.Namespace, settings: Settings) -> int:
 
         logger.info("Stage 3: solving per-shot camera trajectories")
         solved_plan = solve_framing_plan(manifest, registry, plan)
+        clip_threshold = float(
+            getattr(settings, "subject_clipped_threshold", DEFAULT_SUBJECT_CLIPPED_THRESHOLD)
+        )
+        solved_plan = apply_subject_clipping_flags(
+            solved_plan,
+            registry,
+            manifest,
+            threshold=clip_threshold,
+        )
         _write_json_atomic(
             safe_resolve_path(work_dir, "edl_v1_solved.json"),
             solved_plan.model_dump_json(indent=2),
@@ -387,6 +450,24 @@ def _cmd_stage0(args: argparse.Namespace, settings: Settings) -> int:
                         content_type="application/zip",
                     )
 
+            normalized_sheets: list[ContactSheetSpec] = []
+            for sheet_spec in manifest.contact_sheets:
+                sheet_name = f"contact_sheet_{sheet_spec.sheet_index}.jpg"
+                sheet_path = safe_resolve_path(artifacts_dir, sheet_name)
+                if not sheet_path.is_file():
+                    continue
+                sheet_uri = f"{gcs_prefix}/{sheet_name}"
+                normalized_sheets.append(sheet_spec.model_copy(update={"gcs_uri": sheet_uri}))
+                if args.upload_gcs and local_root is None:
+                    _upload_file_to_gcs(
+                        sheet_path,
+                        sheet_uri,
+                        settings,
+                        content_type="image/jpeg",
+                    )
+            if normalized_sheets != manifest.contact_sheets:
+                manifest = manifest.model_copy(update={"contact_sheets": normalized_sheets})
+
             thumb_path = safe_resolve_path(artifacts_dir, "thumbnail.jpg")
             if thumb_path.is_file() and args.upload_gcs and local_root is None:
                 _upload_file_to_gcs(
@@ -445,7 +526,11 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
         ChapterProgressEvent,
         run_gemini_video_director_with_metrics,
     )
-    from worker.stages.stage3_camera import solve_framing_plan
+    from worker.stages.stage3_camera import (
+        DEFAULT_SUBJECT_CLIPPED_THRESHOLD,
+        apply_subject_clipping_flags,
+        solve_framing_plan,
+    )
 
     job_id = sanitize_identifier(args.job_id, "job_id")
     tenant_id = args.tenant_id
@@ -595,6 +680,15 @@ def _cmd_stage2(args: argparse.Namespace, settings: Settings) -> int:
             _write_json_atomic(registry_path, registry.model_dump_json(indent=2))
 
             solved_plan = solve_framing_plan(manifest, registry, plan)
+            clip_threshold = float(
+                getattr(settings, "subject_clipped_threshold", DEFAULT_SUBJECT_CLIPPED_THRESHOLD)
+            )
+            solved_plan = apply_subject_clipping_flags(
+                solved_plan,
+                registry,
+                manifest,
+                threshold=clip_threshold,
+            )
             edl_filename = f"edl_v{solved_plan.edl_version}.json"
             edl_path = safe_resolve_path(artifacts_dir, edl_filename)
             _write_json_atomic(edl_path, solved_plan.model_dump_json(indent=2))
@@ -706,7 +800,7 @@ def _cmd_render_single(args: argparse.Namespace, settings: Settings) -> int:
     try:
         if args.sync_db:
             db_reporter.report_render_started(
-                settings, job_id, tenant_id, run_id, label="Single-pass render"
+                settings, job_id, tenant_id, run_id, label="Rendering video"
             )
 
         with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
@@ -741,15 +835,15 @@ def _cmd_render_single(args: argparse.Namespace, settings: Settings) -> int:
                 _upload_file_to_gcs(
                     out_path, args.output_gcs_uri, settings, content_type="video/mp4"
                 )
-            low_res = manifest.media.display_height < 720
+            active_h_px = manifest.media.display_height * manifest.media.global_active_rect.height
+            low_res = active_h_px < 720.0
             out_w, out_h = solved_plan.target_aspect.canvas_size(low_res=low_res)
-            codec_summary = {
-                "video": "h264",
-                "audio": "aac" if manifest.media.has_audio else "none",
-                "width": out_w,
-                "height": out_h,
-                "faststart": True,
-            }
+            codec_summary = _build_export_codec_summary(
+                out_path,
+                manifest,
+                fallback_width=out_w,
+                fallback_height=out_h,
+            )
 
         if args.sync_db:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -789,7 +883,7 @@ def _cmd_render_map(args: argparse.Namespace, settings: Settings) -> int:
                 job_id,
                 tenant_id,
                 run_id,
-                label=f"Map task {task_index + 1}/{task_count}",
+                label=f"Rendering part {task_index + 1} of {task_count}",
             )
 
         with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
@@ -876,7 +970,7 @@ def _cmd_render_reduce(args: argparse.Namespace, settings: Settings) -> int:
     try:
         if args.sync_db:
             db_reporter.report_render_started(
-                settings, job_id, tenant_id, run_id, label="Reduce concat & audio mux"
+                settings, job_id, tenant_id, run_id, label="Combining video and audio"
             )
 
         with _workspace_dir(Path(args.work_dir) if args.work_dir else None) as work_dir:
@@ -933,11 +1027,7 @@ def _cmd_render_reduce(args: argparse.Namespace, settings: Settings) -> int:
                 _upload_file_to_gcs(
                     out_path, args.output_gcs_uri, settings, content_type="video/mp4"
                 )
-            codec_summary = {
-                "video": "h264",
-                "audio": "aac" if manifest.media.has_audio else "none",
-                "faststart": True,
-            }
+            codec_summary = _build_export_codec_summary(out_path, manifest)
 
         if args.sync_db:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -1107,7 +1197,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--job-id", required=True)
     p_mf.add_argument("--tenant-id", default="dev-local")
     p_mf.add_argument("--error-code", default="WORKFLOW_FAILED")
-    p_mf.add_argument("--error-message", default="Workflow execution failed.")
+    p_mf.add_argument("--error-message", default="Processing failed.")
     p_mf.add_argument("--render-run-id", default=None)
     p_mf.add_argument("--sync-db", action="store_true")
 

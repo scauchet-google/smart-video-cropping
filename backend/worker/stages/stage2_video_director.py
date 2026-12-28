@@ -1170,10 +1170,13 @@ def _materialize_shot(
 
         if kf.active_speaker_slot == "primary":
             p_spk, s_spk = 0.95, 0.05
+            p_active_speaker, s_active_speaker = True, False
         elif kf.active_speaker_slot == "secondary":
             p_spk, s_spk = 0.05, 0.95
+            p_active_speaker, s_active_speaker = False, True
         else:
             p_spk, s_spk = 0.80, 0.50
+            p_active_speaker, s_active_speaker = False, False
 
         fl = (
             FaceLandmarks(
@@ -1196,6 +1199,7 @@ def _materialize_shot(
                 gaze_dir_x=kf.gaze_dir_x,
                 lip_activity=p_spk,
                 speaking_score=p_spk,
+                active_speaker=p_active_speaker,
                 face_landmarks=fl,
             )
         )
@@ -1210,6 +1214,7 @@ def _materialize_shot(
                         bbox=sbox,
                         lip_activity=s_spk,
                         speaking_score=s_spk,
+                        active_speaker=s_active_speaker,
                     )
                 )
 

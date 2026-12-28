@@ -23,7 +23,7 @@ All acceptance criteria bind to these canonical contract values:
 - **`ContentPreset`**: `AUTO_DIRECTOR`, `SPEAKER_INTERVIEW`, `SPORTS_ACTION`, `SCREEN_DEMO`
 - **`SmoothingPreset`**: `LOCKED`, `CINEMATIC`, `RESPONSIVE`
 - **`TargetAspect`**: `9:16` (MVP required), `4:5` (schema-ready), `1:1` (schema-ready)
-- **`BillingTier`**: `INTERACTIVE` (default; Vertex AI Standard), `ARCHIVE` (Vertex AI Batch/Flex)
+- **`BillingTier`**: `INTERACTIVE` (default; Vertex AI Standard), `ARCHIVE` (**Not implemented** — hidden in UI; API/DB fields retained for future implementation)
 
 ---
 
@@ -57,9 +57,10 @@ V2 exposes a dead `Speaker`/`Action` toggle and an `aggressiveness` slider that 
 **Acceptance Criteria:**
 - **Given** I configure a new job, **When** I view the framing controls, **Then** I can select:
   - `ContentPreset`: `AUTO_DIRECTOR` (default), `SPEAKER_INTERVIEW`, `SPORTS_ACTION`, or `SCREEN_DEMO`.
-  - `SmoothingPreset`: `LOCKED`, `CINEMATIC` (default), or `RESPONSIVE`.
-  - Wide/untracked fallback: `FIT_WIDTH_BLUR_PAD` (default) or `STATIC_CENTER`.
-  - `TargetAspect`: `9:16` (active in MVP; `4:5` and `1:1` displayed as schema-ready or gated by feature flag).
+  - `SmoothingPreset`: `LOCKED`, `CINEMATIC` (default), or `RESPONSIVE` (available under collapsed Advanced settings; defaults automatically from `ContentPreset` unless manually overridden).
+  - Wide/untracked fallback (`STATIC_CENTER` fallback): **Not implemented (hidden in UI; API/DB fields retained for future implementation)** — UI always sends `FIT_WIDTH_BLUR_PAD`.
+  - Processing Priority (`ARCHIVE` billing tier): **Not implemented (hidden in UI; API/DB fields retained for future implementation)** — UI always sends `INTERACTIVE`.
+  - `TargetAspect`: `9:16` (active in MVP; `4:5` and `1:1` remain schema-ready and hidden in UI until implemented).
 - **Given** I select `SCREEN_DEMO`, **When** the job runs `analysis-workflow`, **Then** the AI director prioritizes `FIT_WIDTH_BLUR_PAD` on slides, UI walkthroughs, and dense text frames instead of cropping through readable text.
 - **Given** I select `SPORTS_ACTION` and `RESPONSIVE`, **When** the job runs analysis and trajectory solving, **Then** both `ContentPreset` and `SmoothingPreset` are persisted on the job record and actively parameterize the AI director prompt and `CameraPathSolver`.
 - **Given** I want to evaluate the system without uploading a file, **When** I open the collapsible sample-clip drawer (`GET /api/v1/demos`), **Then** I can pick from server-allowlisted demo clips by `demo_id` labeled by footage archetype (Interview, 2-Speaker Panel, Sports, Screen Demo, B-Roll) with duration and estimated processing time shown, launching `POST /api/v1/jobs` (`source_type: "DEMO"`, `demo_id`) directly into `QUEUED_ANALYSIS`.
@@ -281,7 +282,7 @@ V2 leaves rendered MP4s in the working directory, ignores GCS temp cleanup on cr
 **Acceptance Criteria:**
 - **Given** Private GCS buckets store `raw/`, `artifacts/`, and `outputs/`, **When** lifecycle rules are deployed, **Then** ephemeral intermediate artifacts expire automatically (e.g., 7 days), `raw/` and `outputs/` follow configurable retention TTLs (e.g., 30 days) with an explicit opt-in archive flag, and worker local `/tmp/smartcrop/{job_id}` scratch cleans up unconditionally in `finally` blocks.
 - **Given** a tenant submits uploads or jobs, **When** limits are checked, **Then** the Control Plane enforces configurable max upload size, max video duration, per-tenant active job concurrency, and signed-URL mint rate limits, returning structured `429` or `413` responses surfaced clearly in the UI.
-- **Given** a job finishes `analysis-workflow` and `render-workflow`, **When** metrics are recorded in Cloud SQL and Cloud Monitoring, **Then** the platform logs exact Vertex AI `gemini-4-hydrogen` input, implicit-cached, and output tokens, Cloud Run Job vCPU/GiB-seconds, and estimated USD cost per hour of source video, supporting `BillingTier.INTERACTIVE` Standard (`$1.50/$7.50` per 1M tokens) for interactive jobs and `BillingTier.ARCHIVE` Batch/Flex (`$0.75/$3.75` per 1M tokens) for non-urgent archive runs.
+- **Given** a job finishes `analysis-workflow` and `render-workflow`, **When** metrics are recorded in Cloud SQL and Cloud Monitoring, **Then** the platform logs exact Vertex AI `gemini-4-hydrogen` input, implicit-cached, and output tokens, Cloud Run Job vCPU/GiB-seconds, and estimated USD cost per hour of source video, supporting `BillingTier.INTERACTIVE` Standard (`$1.50/$7.50` per 1M tokens) for interactive jobs. Processing Priority (`BillingTier.ARCHIVE` Batch/Flex) is **Not implemented (hidden in UI; API/DB fields retained for future implementation)**.
 - **Given** the platform runs strictly on 1P GCP Dec 2026 services, **When** dependencies and code are audited, **Then** zero calls exist to deprecated Cloud Video Intelligence API or deprecated `gemini-2.5-flash`.
 
 **Edge Cases Covered:** Orphaned uploads never finalized (`PENDING_UPLOAD` TTL cleanup), worker crash before `/tmp/smartcrop/{job_id}` cleanup, runaway concurrent submissions, budget alerting.
@@ -322,7 +323,7 @@ V2 leaves rendered MP4s in the working directory, ignores GCS temp cleanup on cr
 ## 7. Open Questions & Product Decisions Needed
 
 1. **`4:5` and `1:1` Export in MVP UI vs. Post-MVP**: Schema supports `TargetAspect` (`9:16`, `4:5`, `1:1`), and MVP requires `9:16`. Should `4:5` and `1:1` be hidden in the UI until validated, or exposed behind an opt-in badge? *Recommendation: Persist `TargetAspect` in schema from Day 1; lock UI selector to `9:16` with disabled "Coming soon" pills for `4:5`/`1:1` until post-MVP QA.*
-2. **Batch/Flex Pricing Mode Exposure**: Should users see a `BillingTier` toggle (`INTERACTIVE` Standard vs. `ARCHIVE` Batch/Flex for non-urgent 1h+ archives) in `US-02`, or should the platform route automatically by video duration (e.g., `> 30 min` uses `ARCHIVE`)? *Recommendation: Expose a simple `BillingTier` toggle (`Interactive` vs. `Archive / Lower Cost`) for Broadcast Archivists, defaulting to `INTERACTIVE` for clips `≤ 15 min`.*
+2. **Batch/Flex Pricing Mode Exposure**: Processing Priority (`ARCHIVE` billing tier) is **Not implemented (hidden in UI; API/DB fields retained for future implementation)** until a batch execution path in Stage 2 is built and verified. Keep `BillingTier` in the API/DB schema defaulting to `INTERACTIVE`.
 3. **Retention TTL Defaults**: What default retention period should apply to `raw/` uploads and `outputs/` MP4s before GCS lifecycle deletion (e.g., 7 days for `artifacts/`, 30 days for `raw/` and `outputs/`)? *Recommendation: 7 days `artifacts/`, 30 days `raw/` & `outputs/`, configurable per deployment via Terraform/env.*
 4. **Captions / Burned-in Subtitles**: Because V3 uses Option B native `gemini-4-hydrogen` audio-visual understanding (retiring separate Cloud Speech-to-Text V2 `chirp_3` calls from the default MVP pipeline), should optional SRT/VTT transcript generation and styled burned-in captions be deferred to V3.1 as an opt-in add-on? *Recommendation: Defer optional SRT export and styled burned-in captions to V3.1 to keep MVP latency and TCO minimal.*
 5. **Multi-User Concurrent Editing**: Can two editors within the same tenant open the same job in `AWAITING_AUDIT` simultaneously? *Recommendation: Use optimistic concurrency (`edl_version` ETag / `If-Match`) on `PUT /edl` in MVP and warn on version conflict rather than building real-time collaborative cursors.*

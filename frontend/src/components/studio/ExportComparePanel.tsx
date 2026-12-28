@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   ArrowLeft,
+  ChevronDown,
   Download,
   Pause,
   Play,
@@ -16,7 +17,11 @@ import type {
   JobEventPayload,
   MediaProfile,
 } from "@/api/schemas";
-import { AnalysisProgressPanel } from "@/components/studio/AnalysisProgressPanel";
+import {
+  AnalysisProgressPanel,
+  RenderProgressBar,
+} from "@/components/studio/AnalysisProgressPanel";
+import { formatExportDetails, formatFriendlyError, formatVersionLabel } from "@/lib/labels";
 import type { ConnectionState } from "@/lib/sseClient";
 import {
   drawSourceOverlay,
@@ -24,18 +29,6 @@ import {
   formatTimecode,
   useVideoFrameLoop,
 } from "@/lib/videoSync";
-
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "0 B";
-  const units = ["B", "KiB", "MiB", "GiB"];
-  let idx = 0;
-  let val = bytes;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
-}
 
 export interface ExportComparePanelProps {
   job: JobDetail;
@@ -146,11 +139,7 @@ export function ExportComparePanel({
     [edl, mediaProfile],
   );
 
-  useVideoFrameLoop(
-    resultRef,
-    paintOverlayAndSync,
-    !isRenderActive && Boolean(downloadInfo?.playback_url),
-  );
+  useVideoFrameLoop(resultRef, paintOverlayAndSync, Boolean(downloadInfo?.playback_url));
 
   useEffect(() => {
     const result = resultRef.current;
@@ -159,7 +148,7 @@ export function ExportComparePanel({
     result.volume = volume;
   }, [hasAudio, muted, volume]);
 
-  if (isRenderActive) {
+  if (isRenderActive && !downloadInfo) {
     return (
       <AnalysisProgressPanel
         job={job}
@@ -227,52 +216,70 @@ export function ExportComparePanel({
     }
   };
 
-  const codecSummary = downloadInfo?.codec_summary ?? {};
-  const resolutionLabel =
-    typeof codecSummary.resolution === "string"
-      ? codecSummary.resolution
-      : `${job.target_aspect} Master`;
-  const videoCodec =
-    typeof codecSummary.video_codec === "string" ? codecSummary.video_codec.toUpperCase() : "H.264";
+  const downloadCodecSummary = downloadInfo?.codec_summary;
+  const codecSummary =
+    downloadCodecSummary && Object.keys(downloadCodecSummary).length > 0
+      ? downloadCodecSummary
+      : (job.last_good_render_run?.codec_summary ?? job.latest_render_run?.codec_summary ?? {});
+  const outputBytes =
+    downloadInfo?.bytes ??
+    job.last_good_render_run?.output_bytes ??
+    job.latest_render_run?.output_bytes ??
+    null;
+  const exportDetails = formatExportDetails(codecSummary, outputBytes);
+  const renderVersion =
+    job.last_good_render_run?.edl_version ?? Math.max(1, job.active_edl_version);
+  const metadataLine = exportDetails
+    ? `${exportDetails} · ${formatVersionLabel(renderVersion)}`
+    : isLoadingDownload
+      ? `Loading export details... · ${formatVersionLabel(renderVersion)}`
+      : `${job.target_aspect} video · ${formatVersionLabel(renderVersion)}`;
+
+  const friendlyDownloadError = downloadError ? formatFriendlyError(downloadError) : null;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-bg overflow-hidden">
+      {isRenderActive && (
+        <RenderProgressBar
+          job={job}
+          connectionState={connectionState}
+          isCancelling={isCancelling}
+          onCancel={onCancelRender}
+        />
+      )}
+
       {/* Export Summary Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2.5 shrink-0">
         <div className="min-w-0 space-y-0.5">
-          <p className="text-xs font-medium text-fg truncate">
+          <p className="text-sm font-medium text-fg truncate">
             {downloadInfo?.filename ?? `${job.title} (${job.target_aspect})`}
           </p>
-          <p className="font-mono text-[11px] tabular-nums text-fg-muted">
-            {resolutionLabel} · {videoCodec} BT.709 ·{" "}
-            {downloadInfo ? formatBytes(downloadInfo.bytes) : "Fetching metadata..."} · EDL v
-            {job.active_edl_version}
-          </p>
+          <p className="font-mono text-xs tabular-nums text-fg-muted">{metadataLine}</p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onBackToEdit}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg hover:bg-white/10 transition-colors"
+            className="inline-flex h-8 min-h-7 items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 text-xs font-medium text-fg hover:bg-white/10 transition-colors focus-visible:outline-2 focus-visible:outline-accent"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            Back to Edit
+            Back to edit
           </button>
           <button
             type="button"
             disabled={isDownloading || isLoadingDownload || Boolean(downloadError)}
             onClick={() => void onFreshDownload()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-50 transition-colors"
+            className="inline-flex h-8 min-h-7 items-center gap-1.5 rounded-md bg-accent px-3.5 text-[13px] font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-50 transition-colors focus-visible:outline-2 focus-visible:outline-accent"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            {isDownloading ? "Preparing..." : "Download 9:16 MP4"}
+            {isDownloading ? "Preparing..." : `Download ${job.target_aspect} MP4`}
           </button>
         </div>
       </div>
 
       {/* Error State (zero stock placeholders) */}
-      {downloadError ? (
+      {friendlyDownloadError ? (
         <div className="flex-1 flex items-center justify-center p-6">
           <div
             role="alert"
@@ -281,18 +288,32 @@ export function ExportComparePanel({
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="h-5 w-5 text-status-error shrink-0" aria-hidden="true" />
               <div className="space-y-1">
-                <h3 className="text-sm font-medium text-fg">Unable to load rendered export</h3>
-                <p className="text-xs text-fg-secondary">{downloadError}</p>
+                <h3 className="text-sm font-medium text-fg">Unable to load exported video</h3>
+                <p className="text-xs text-fg-secondary">
+                  {friendlyDownloadError.reassurance} {friendlyDownloadError.action}
+                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={onRetryDownloadFetch}
-              className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg hover:bg-white/10"
+              className="inline-flex h-8 min-h-7 items-center gap-1.5 rounded-md border border-border-strong bg-surface-elevated px-3 text-xs font-medium text-fg hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-accent"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Retry
+              Try again
             </button>
+            <details className="rounded-md border border-border bg-bg/70 group">
+              <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-xs font-medium text-fg-muted hover:text-fg">
+                <span>Details</span>
+                <ChevronDown
+                  className="h-3.5 w-3.5 transition-transform group-open:rotate-180"
+                  aria-hidden="true"
+                />
+              </summary>
+              <p className="border-t border-border px-3 py-2 font-mono text-xs text-fg-muted break-words">
+                {friendlyDownloadError.details}
+              </p>
+            </details>
           </div>
         </div>
       ) : (
@@ -301,8 +322,8 @@ export function ExportComparePanel({
           <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[1fr_minmax(240px,360px)] gap-3 p-3 overflow-hidden">
             {/* Full-Color 16:9 Source + Solved Camera Path Overlay */}
             <div className="flex flex-col min-h-0">
-              <div className="pb-1.5 text-[11px] font-medium text-fg-secondary">
-                16:9 Source + Rendered Camera Path
+              <div className="pb-1.5 text-xs font-medium text-fg-secondary">
+                16:9 Source with crop path
               </div>
               <div className="relative flex-1 min-h-0 rounded-lg border border-border bg-bg overflow-hidden flex items-center justify-center">
                 {signedSourceUrl ? (
@@ -329,15 +350,15 @@ export function ExportComparePanel({
               </div>
             </div>
 
-            {/* Rendered 9:16 Master */}
+            {/* Exported Vertical Video */}
             <div className="flex flex-col min-h-0">
-              <div className="pb-1.5 text-[11px] font-medium text-fg-secondary">
-                Rendered {job.target_aspect} MP4
+              <div className="pb-1.5 text-xs font-medium text-fg-secondary">
+                Exported {job.target_aspect} video
               </div>
               <div className="flex-1 min-h-0 rounded-lg border border-border bg-bg flex items-center justify-center p-2 overflow-hidden">
                 {isLoadingDownload || !downloadInfo ? (
                   <output
-                    aria-label="Loading rendered video"
+                    aria-label="Loading exported video"
                     className="block h-full aspect-[9/16] rounded-sm bg-surface-elevated animate-pulse"
                   />
                 ) : (
@@ -349,6 +370,12 @@ export function ExportComparePanel({
                     onLoadedMetadata={(e) => {
                       const d = e.currentTarget.duration;
                       if (Number.isFinite(d) && d > 0) setDuration(d);
+                    }}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => {
+                      if (!sourceWaitingRef.current && !resultWaitingRef.current) {
+                        setIsPlaying(false);
+                      }
                     }}
                     onWaiting={() => handlePeerWaiting("result")}
                     onCanPlay={() => handlePeerCanPlay("result")}
@@ -363,13 +390,13 @@ export function ExportComparePanel({
           </div>
 
           {/* Locked Bidirectional Master Transport */}
-          <div className="flex items-center gap-3 border-t border-border bg-surface px-4 py-2.5 shrink-0">
+          <div className="flex items-center gap-3 border-t border-border bg-surface px-4 py-2 shrink-0">
             <button
               type="button"
               disabled={!downloadInfo}
               onClick={handleTogglePlay}
               aria-label={isPlaying ? "Pause comparison" : "Play comparison"}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-40"
+              className="inline-flex h-8 w-8 min-h-7 items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-accent"
             >
               {isPlaying ? (
                 <Pause className="h-4 w-4" aria-hidden="true" />
@@ -386,9 +413,9 @@ export function ExportComparePanel({
               max={duration > 0 ? duration : 1}
               step={0.01}
               value={Math.min(currentTime, duration > 0 ? duration : 1)}
-              aria-label="Comparison master timeline"
+              aria-label="Comparison timeline"
               onChange={(e) => handleSeek(Number.parseFloat(e.target.value))}
-              className="flex-1 h-1.5"
+              className="flex-1 h-2"
             />
             <span className="font-mono text-xs tabular-nums text-fg-muted shrink-0">
               {formatTimecode(duration)}
@@ -400,7 +427,7 @@ export function ExportComparePanel({
                 disabled={!hasAudio}
                 onClick={() => setMuted((m) => !m)}
                 aria-label={!hasAudio ? "No audio track" : muted ? "Unmute" : "Mute"}
-                className="rounded-md p-1.5 text-fg-secondary hover:bg-surface-elevated hover:text-fg disabled:text-fg-subtle"
+                className="inline-flex h-7 w-7 min-h-7 items-center justify-center rounded-md text-fg-secondary hover:bg-surface-elevated hover:text-fg disabled:text-fg-subtle focus-visible:outline-2 focus-visible:outline-accent"
               >
                 {!hasAudio || muted || volume === 0 ? (
                   <VolumeX className="h-4 w-4" aria-hidden="true" />
@@ -421,7 +448,7 @@ export function ExportComparePanel({
                   setVolume(v);
                   if (v > 0 && muted) setMuted(false);
                 }}
-                className="w-20 h-1.5 disabled:opacity-40"
+                className="w-20 h-2 disabled:opacity-40"
               />
             </div>
           </div>

@@ -285,6 +285,7 @@ class LocalSubprocessOrchestrator:
         env["DIRECTOR_CONCURRENCY"] = str(self._settings.director_concurrency)
         env["MAX_SHOT_DURATION_SEC"] = str(self._settings.max_shot_duration_sec)
         env["ENABLE_CONTENT_LAYERS"] = "true" if self._settings.enable_content_layers else "false"
+        env["SUBJECT_CLIPPED_THRESHOLD"] = str(self._settings.subject_clipped_threshold)
         existing_pp = env.get("PYTHONPATH", "")
         backend_str = str(self._backend_root)
         env["PYTHONPATH"] = f"{backend_str}:{existing_pp}" if existing_pp else backend_str

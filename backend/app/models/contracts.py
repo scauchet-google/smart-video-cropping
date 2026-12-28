@@ -232,6 +232,36 @@ class ScreenMetrics(StrictModel):
     active_diff_bbox: NormalizedBox | None = None
 
 
+class ShotThumbnailTile(StrictModel):
+    """Tile coordinates for a shot inside a 10x10 contact sheet."""
+
+    sheet_index: int = Field(ge=0)
+    col: int = Field(ge=0)
+    row: int = Field(ge=0)
+
+
+class ContactSheetSpec(StrictModel):
+    """Persisted storage metadata for a shot thumbnail contact sheet."""
+
+    sheet_index: int = Field(ge=0)
+    gcs_uri: str = Field(min_length=1)
+    columns: int = Field(default=10, ge=1)
+    rows: int = Field(default=10, ge=1)
+    tile_width: int = Field(default=160, gt=0)
+    tile_height: int = Field(default=90, gt=0)
+
+
+class SignedContactSheet(StrictModel):
+    """Signed contact sheet descriptor returned to Studio clients."""
+
+    sheet_index: int = Field(ge=0)
+    url: str = Field(min_length=1)
+    columns: int = Field(default=10, ge=1)
+    rows: int = Field(default=10, ge=1)
+    tile_width: int = Field(default=160, gt=0)
+    tile_height: int = Field(default=90, gt=0)
+
+
 class ShotSegment(StrictModel):
     shot_id: str = Field(min_length=1)
     start_frame: int = Field(ge=0)
@@ -242,6 +272,7 @@ class ShotSegment(StrictModel):
     active_rect: NormalizedBox = Field(default_factory=_full_frame_box)
     sample_fps: float | None = Field(default=None, gt=0.0)
     som_keyframe_gcs_uri: str | None = None
+    thumbnail_tile: ShotThumbnailTile | None = None
     content_signals: ScreenMetrics | None = None
     motion_score: float | None = Field(default=None, ge=0.0)
     track_ids: list[int] = Field(default_factory=list)
@@ -271,6 +302,7 @@ class MediaManifest(StrictModel):
     media: MediaProfile
     shots: list[ShotSegment] = Field(min_length=1)
     midpoints_archive_gcs_uri: str | None = None
+    contact_sheets: list[ContactSheetSpec] = Field(default_factory=list)
     analysis_proxy_gcs_uri: str | None = None
     tracking_proxy_gcs_uri: str | None = None
 
@@ -321,6 +353,7 @@ class TrackFrame(StrictModel):
     gaze_dir_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     lip_activity: float = Field(default=0.0, ge=0.0, le=1.0)
     speaking_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    active_speaker: bool | None = None
     face_landmarks: FaceLandmarks | None = None
 
 
@@ -660,12 +693,28 @@ class EdlUpdateRequest(StrictModel):
     segments: list[EdlShotPatch] = Field(min_length=1)
 
 
+class EdlSolveRequest(StrictModel):
+    """Strict payload for POST /api/v1/jobs/{job_id}/edl/solve (preview without saving)."""
+
+    target_aspect: TargetAspect = TargetAspect.PORTRAIT_9_16
+    segment: EdlShotPatch
+
+
+class EdlSolveResponse(StrictModel):
+    """Solved preview camera path for a single shot segment."""
+
+    segment_id: str = Field(min_length=1)
+    preview_path: list[PreviewPathPoint] = Field(default_factory=list)
+
+
 class EdlResponse(StrictModel):
     edl: FramingPlan
     track_summaries: list[Track]
     media_profile: MediaProfile
     signed_source_url: str
     signed_thumbnails: dict[str, str] = Field(default_factory=dict)
+    thumbnail_sheets: list[SignedContactSheet] = Field(default_factory=list)
+    shot_thumbnail_tiles: dict[str, ShotThumbnailTile] = Field(default_factory=dict)
     expires_at: datetime
 
 

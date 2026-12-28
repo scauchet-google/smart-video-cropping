@@ -70,24 +70,30 @@ export function ConfirmDialog({
           onCancel();
         }
       }}
-      className="m-auto w-full max-w-md rounded-[var(--radius-lg)] border border-border-strong bg-surface p-6 text-fg shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !busy) {
+          e.preventDefault();
+          onCancel();
+        }
+      }}
+      className="m-auto w-[calc(100%-2rem)] max-w-md rounded-[var(--radius-lg)] border border-border-strong bg-surface p-6 text-fg shadow-[0_12px_32px_rgba(0,0,0,0.65)]"
     >
       <div className="space-y-3">
-        <h1 id={titleId} className="text-base font-semibold tracking-tight text-fg">
+        <h2 id={titleId} className="text-base font-semibold tracking-tight text-fg">
           {title}
-        </h1>
+        </h2>
         <p id={descId} className="text-sm leading-relaxed text-fg-secondary">
           {description}
         </p>
       </div>
 
-      <div className="mt-6 flex items-center justify-end gap-2.5">
+      <div className="mt-6 flex flex-wrap items-center justify-end gap-2.5">
         <button
           ref={cancelBtnRef}
           type="button"
           disabled={busy}
           onClick={onCancel}
-          className="rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg transition-colors duration-150 hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          className="inline-flex min-h-9 items-center justify-center rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg transition-colors duration-150 hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           {cancelLabel}
         </button>
@@ -97,7 +103,7 @@ export function ConfirmDialog({
           disabled={busy}
           onClick={onConfirm}
           className={cn(
-            "inline-flex items-center gap-2 rounded-[var(--radius-md)] px-3.5 py-2 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2",
+            "inline-flex min-h-9 items-center justify-center gap-2 rounded-[var(--radius-md)] px-3.5 py-2 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2",
             destructive
               ? "bg-status-error text-bg hover:bg-status-error/90 focus-visible:outline-status-error"
               : "bg-accent text-accent-fg hover:bg-accent-hover focus-visible:outline-accent",

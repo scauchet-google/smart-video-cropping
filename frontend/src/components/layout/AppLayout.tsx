@@ -10,7 +10,7 @@ export function AppLayout({ children }: { children?: ReactNode }) {
   return (
     <div
       className={cn(
-        "flex flex-col bg-bg text-fg md:flex-row",
+        "flex flex-col overflow-x-hidden bg-bg text-fg md:flex-row",
         isStudioRoute ? "h-dvh overflow-hidden" : "min-h-dvh",
       )}
     >
@@ -21,7 +21,7 @@ export function AppLayout({ children }: { children?: ReactNode }) {
           "flex min-w-0 flex-1 flex-col bg-bg",
           isStudioRoute
             ? "min-h-0 overflow-hidden"
-            : "overflow-y-auto px-4 py-6 sm:px-6 lg:px-8 custom-scrollbar",
+            : "overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 lg:px-8 custom-scrollbar",
         )}
       >
         {children ?? <Outlet />}
