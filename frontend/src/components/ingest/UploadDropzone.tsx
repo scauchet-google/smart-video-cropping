@@ -101,7 +101,7 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
         onDrop={handleDrop}
         aria-describedby={validationError ? "upload-dropzone-error" : "upload-dropzone-hint"}
         className={cn(
-          "group flex w-full flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed px-5 py-6 text-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50",
+          "group flex min-h-[180px] w-full flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed px-6 py-8 text-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 xl:min-h-[210px]",
           isDragging
             ? "border-accent bg-accent/10"
             : validationError
@@ -111,7 +111,7 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
       >
         <div
           className={cn(
-            "mb-2.5 flex h-10 w-10 items-center justify-center rounded-[var(--radius-md)] border transition-colors duration-150",
+            "mb-3 flex h-11 w-11 items-center justify-center rounded-[var(--radius-md)] border transition-colors duration-150",
             isDragging
               ? "border-accent bg-accent text-accent-fg"
               : "border-border-strong bg-surface-elevated text-fg-secondary group-hover:text-fg",
@@ -124,10 +124,10 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
           )}
         </div>
 
-        <p className="text-sm font-medium text-fg">
+        <p className="text-base font-medium text-fg">
           {isDragging ? "Drop video file to add" : "Drop a 16:9 video or click to browse"}
         </p>
-        <p id="upload-dropzone-hint" className="mt-1 text-xs text-fg-muted">
+        <p id="upload-dropzone-hint" className="mt-1.5 text-xs text-fg-muted">
           MP4, MOV, WebM, or MKV · Up to{" "}
           <span className="font-mono tabular-nums text-fg-secondary">10 GiB</span>
         </p>
