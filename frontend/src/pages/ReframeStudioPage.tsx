@@ -257,6 +257,16 @@ export function ReframeStudioPage() {
 
   // Track pointer vs keyboard (Tab) focus navigation globally (Item 10)
   useEffect(() => {
+    if (!job) {
+      document.title = "Reframe Studio";
+      return;
+    }
+    document.title = STREAMING_STATUSES.has(job.status)
+      ? `${job.progress_pct}% · ${job.title}`
+      : `${job.title} · Reframe Studio`;
+  }, [job]);
+
+  useEffect(() => {
     const onPointerDown = () => {
       lastInputModalityRef.current = "pointer";
     };

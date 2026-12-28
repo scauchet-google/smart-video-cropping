@@ -390,7 +390,7 @@ export function DualStageCanvas({
     <div className="flex-1 min-h-0 bg-bg grid grid-cols-1 lg:grid-cols-[1fr_minmax(220px,320px)] gap-3 p-3 overflow-hidden">
       {/* Left 16:9 Source Monitor (flat #08090a matte, zero glow) */}
       <div className="flex flex-col min-h-0 min-w-0">
-        <div className="flex items-center justify-between gap-2 pb-1.5 text-xs text-fg-muted">
+        <div className="mb-1.5 flex h-6 items-center justify-between gap-2 text-xs text-fg-muted">
           <span className="font-medium text-fg-secondary truncate">16:9 Source</span>
           <span className="font-mono text-xs tabular-nums shrink-0">
             {mediaProfile
@@ -514,7 +514,7 @@ export function DualStageCanvas({
 
       {/* Right Live 9:16 Preview Canvas */}
       <div className="flex flex-col min-h-0 min-w-0">
-        <div className="flex items-center justify-between gap-2 pb-1.5 text-xs text-fg-muted">
+        <div className="mb-1.5 flex h-6 items-center justify-between gap-2 text-xs text-fg-muted">
           <span className="font-medium text-fg-secondary truncate">{targetAspect} Preview</span>
           {selectedSegment && <FramingModePill mode={selectedSegment.framing_mode} />}
         </div>

@@ -273,8 +273,8 @@ export function ShotTimeline({
                   className={cn(
                     "block h-2.5 w-2.5 rotate-45 border transition-transform",
                     isActiveKf
-                      ? "scale-110 border-bg bg-track-primary"
-                      : "border-bg bg-fg hover:bg-track-primary",
+                      ? "scale-110 border-bg bg-accent"
+                      : "border-bg bg-fg hover:bg-accent",
                   )}
                 />
               </button>

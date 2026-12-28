@@ -394,6 +394,7 @@ export const JobDetailSchema = z.object({
   progress_pct: z.number().int().min(0).max(100),
   checkpoint_stage: z.string().nullable().optional(),
   active_edl_version: z.number().int().nonnegative(),
+  thumbnail_url: SafeMediaUrlSchema.nullable().optional(),
   latest_render_run: RenderRunSummarySchema.nullable().optional(),
   last_good_render_run: RenderRunSummarySchema.nullable().optional(),
   cost_metrics: CostMetricsSchema.default({

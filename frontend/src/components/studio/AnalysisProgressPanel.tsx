@@ -6,10 +6,11 @@ import {
   RefreshCw,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
+import { apiUrl } from "@/api/client";
 import type { JobDetail, JobEventPayload, JobStatus } from "@/api/schemas";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { JobStatusPill } from "@/components/common/StatusPill";
+import { FrameGlyph } from "@/components/common/FrameGlyph";
 import {
   ANALYSIS_STAGE_MILESTONES,
   formatConnectionState,
@@ -221,6 +222,9 @@ export function AnalysisProgressPanel({
 }: AnalysisProgressPanelProps) {
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [failedPosterUrl, setFailedPosterUrl] = useState<string | null>(null);
+
+  const jobThumbUrl = job.thumbnail_url ?? null;
 
   const isActive = ACTIVE_STATUSES.has(job.status);
   const isFailed = job.status === "FAILED";
@@ -285,25 +289,53 @@ export function AnalysisProgressPanel({
   const connNotice = isActive ? formatConnectionState(connectionState) : null;
   const friendlyError = isFailed ? formatFriendlyError(job.error) : null;
 
-  const subtitle = latestEvent
+  const heading = isFailed
+    ? isRenderPhase
+      ? "Render stopped"
+      : "Analysis stopped"
+    : isCancelled
+      ? isRenderPhase
+        ? "Render cancelled"
+        : "Analysis cancelled"
+      : isRenderPhase
+        ? `Rendering ${job.target_aspect} video`
+        : "Preparing your video";
+
+  const rawSubtitle = latestEvent
     ? sanitizeVisibleMessage(latestEvent.message, latestEvent.stage)
     : isRenderPhase
       ? "Applying your framing edits and rendering vertical video."
       : "Finding shots and choosing the best vertical framing.";
+  const hideSubtitle =
+    isFailed ||
+    isCancelled ||
+    (hasChapterProgress && latestEvent !== null && /chapter\s+\d+\s*\/\s*\d+/i.test(rawSubtitle));
+
+  const showPosterImage = Boolean(jobThumbUrl) && failedPosterUrl !== jobThumbUrl;
 
   return (
     <div className="flex-1 overflow-y-auto custom-scrollbar p-6">
       <div className="max-w-3xl mx-auto space-y-5">
         <div className="rounded-lg border border-border bg-surface p-5 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2.5">
-                <h2 className="text-base font-medium tracking-tight text-fg">
-                  {isRenderPhase ? `Rendering ${job.target_aspect} video` : "Preparing your video"}
-                </h2>
-                <JobStatusPill status={job.status} />
+            <div className="flex min-w-0 items-center gap-4">
+              <div className="relative flex aspect-video w-36 shrink-0 items-center justify-center overflow-hidden rounded-[var(--radius-md)] border border-border bg-bg sm:w-48">
+                {showPosterImage && jobThumbUrl ? (
+                  <img
+                    src={jobThumbUrl.startsWith("/") ? apiUrl(jobThumbUrl) : jobThumbUrl}
+                    alt={`Preview frame for ${job.title}`}
+                    className="h-full w-full object-cover"
+                    onError={() => setFailedPosterUrl(jobThumbUrl)}
+                  />
+                ) : (
+                  <FrameGlyph className="h-8 w-16 text-fg-muted" />
+                )}
               </div>
-              <p className="text-xs text-fg-muted">{subtitle}</p>
+
+              <div className="min-w-0 space-y-1">
+                <h2 className="text-base font-medium tracking-tight text-fg">{heading}</h2>
+                {!hideSubtitle && <p className="text-xs text-fg-muted">{rawSubtitle}</p>}
+              </div>
             </div>
 
             <div className="flex items-center gap-3">
@@ -341,6 +373,11 @@ export function AnalysisProgressPanel({
               className="lunear-progress"
               max={100}
               value={job.progress_pct}
+              style={
+                isFailed
+                  ? ({ "--progress-bar-fill": "var(--color-status-error)" } as CSSProperties)
+                  : undefined
+              }
               aria-label="Job progress"
             />
           </div>

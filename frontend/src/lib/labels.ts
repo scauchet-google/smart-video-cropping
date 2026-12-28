@@ -179,7 +179,7 @@ export const ANALYSIS_STAGE_MILESTONES: readonly StageMilestone[] = [
   },
   {
     id: "ready",
-    label: "Ready",
+    label: "Ready to review",
     description: "Ready for your review",
   },
 ];

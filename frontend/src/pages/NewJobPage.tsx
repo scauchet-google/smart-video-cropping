@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowLeft, ArrowRight, Loader2, X } from "lucide-react";
-import { useCallback, useId, useRef, useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, cancelJob, completeUpload, createJob } from "@/api/client";
 import type { ContentPreset, DemoItem, SmoothingPreset } from "@/api/schemas";
 import { useToastStore } from "@/components/common/ToastRegion";
@@ -39,8 +39,22 @@ function formatEta(seconds: number | null): string {
 export function NewJobPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const prioritizeSamples = searchParams.get("samples") === "1";
   const pushToast = useToastStore((s) => s.pushToast);
   const titleId = useId();
+  const sampleHeaderRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    document.title = "New Reframe · Reframe Studio";
+  }, []);
+
+  useEffect(() => {
+    if (prioritizeSamples) {
+      setSamplesOpen(true);
+      sampleHeaderRef.current?.focus();
+    }
+  }, [prioritizeSamples]);
 
   const initialDefaults = (location.state as LocationState | null)?.presetDefaults;
   const initialContentPreset: ContentPreset = initialDefaults?.contentPreset ?? "AUTO_DIRECTOR";
@@ -379,6 +393,19 @@ export function NewJobPage() {
                 </div>
               )}
             </section>
+          ) : prioritizeSamples ? (
+            <>
+              <SampleClipsDrawer
+                open={samplesOpen}
+                onOpenChange={setSamplesOpen}
+                disabled={submitting}
+                launchingDemoId={launchingDemoId}
+                highlighted
+                headerButtonRef={sampleHeaderRef}
+                onLaunchDemo={(demo) => void handleLaunchDemo(demo)}
+              />
+              <UploadDropzone disabled={submitting} onFileSelect={handleFileSelect} />
+            </>
           ) : (
             <>
               <UploadDropzone disabled={submitting} onFileSelect={handleFileSelect} />

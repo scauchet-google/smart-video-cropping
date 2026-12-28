@@ -9,7 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import type {
   DownloadResponse,
   FramingPlan,
@@ -415,7 +415,12 @@ export function ExportComparePanel({
               value={Math.min(currentTime, duration > 0 ? duration : 1)}
               aria-label="Comparison timeline"
               onChange={(e) => handleSeek(Number.parseFloat(e.target.value))}
-              className="flex-1 h-2"
+              style={
+                {
+                  "--range-pct": `${Math.max(0, Math.min(100, (Math.min(currentTime, duration > 0 ? duration : 1) / (duration > 0 ? duration : 1)) * 100))}%`,
+                } as CSSProperties
+              }
+              className="flex-1"
             />
             <span className="font-mono text-xs tabular-nums text-fg-muted shrink-0">
               {formatTimecode(duration)}
@@ -448,7 +453,12 @@ export function ExportComparePanel({
                   setVolume(v);
                   if (v > 0 && muted) setMuted(false);
                 }}
-                className="w-20 h-2 disabled:opacity-40"
+                style={
+                  {
+                    "--range-pct": `${Math.max(0, Math.min(100, (!hasAudio || muted ? 0 : volume) * 100))}%`,
+                  } as CSSProperties
+                }
+                className="w-20 disabled:opacity-40"
               />
             </div>
           </div>

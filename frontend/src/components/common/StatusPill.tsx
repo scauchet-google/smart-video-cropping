@@ -48,9 +48,9 @@ const JOB_STATUS_STYLES: Record<JobStatus, StatusStyle> = {
 
 const FRAMING_MODE_STYLES: Record<FramingMode, string> = {
   TRACK_SUBJECT: "bg-track-primary/12 text-track-primary border-track-primary/30",
-  SPEAKER_CUT: "bg-status-analyzing/12 text-status-analyzing border-status-analyzing/30",
+  SPEAKER_CUT: "bg-track-primary/12 text-track-primary border-track-primary/30",
   SPLIT_SCREEN_2UP: "bg-track-secondary/12 text-track-secondary border-track-secondary/30",
-  FIT_WIDTH_BLUR_PAD: "bg-status-warning/12 text-status-warning border-status-warning/30",
+  FIT_WIDTH_BLUR_PAD: "bg-surface-elevated text-fg-secondary border-border-strong",
   STATIC_CENTER: "bg-surface-elevated text-fg-secondary border-border-strong",
   MANUAL_CROP: "bg-accent/18 text-fg border-accent/50",
 };

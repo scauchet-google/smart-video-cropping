@@ -1,7 +1,9 @@
 import { ChevronDown, ChevronRight, Film, Loader2, Play, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { type RefObject, useCallback, useEffect, useState } from "react";
 import { apiUrl, listDemos } from "@/api/client";
 import type { DemoItem } from "@/api/schemas";
+import { FrameGlyph } from "@/components/common/FrameGlyph";
+import { cn } from "@/lib/utils";
 import { formatTimecode } from "@/lib/videoSync";
 
 export interface SampleClipsDrawerProps {
@@ -10,6 +12,8 @@ export interface SampleClipsDrawerProps {
   onOpenChange?: (open: boolean) => void;
   disabled?: boolean;
   launchingDemoId?: string | null;
+  highlighted?: boolean;
+  headerButtonRef?: RefObject<HTMLButtonElement | null>;
   onLaunchDemo: (demo: DemoItem) => void;
 }
 
@@ -19,6 +23,8 @@ export function SampleClipsDrawer({
   onOpenChange,
   disabled = false,
   launchingDemoId = null,
+  highlighted = false,
+  headerButtonRef,
   onLaunchDemo,
 }: SampleClipsDrawerProps) {
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
@@ -61,17 +67,23 @@ export function SampleClipsDrawer({
   return (
     <section
       aria-label="Sample clips"
-      className="rounded-[var(--radius-lg)] border border-border bg-surface"
+      className={cn(
+        "rounded-[var(--radius-lg)] border bg-surface",
+        highlighted ? "border-accent/60" : "border-border",
+      )}
     >
       <button
+        ref={headerButtonRef}
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-100 hover:bg-surface-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
       >
         <div className="flex items-center gap-2">
-          <Film className="h-4 w-4 text-status-analyzing" aria-hidden="true" />
-          <span className="text-sm font-medium text-fg">Or try a sample clip</span>
+          <Film className="h-4 w-4 text-fg-secondary" aria-hidden="true" />
+          <span className="text-sm font-medium text-fg">
+            {highlighted ? "Sample clips" : "Or try a sample clip"}
+          </span>
           {loadedOnce && demos.length > 0 && (
             <span className="rounded-full border border-border-strong bg-surface-elevated px-2 py-0.5 font-mono text-xs tabular-nums text-fg-muted">
               {demos.length}
@@ -140,7 +152,7 @@ export function SampleClipsDrawer({
                           }
                         />
                       ) : (
-                        <Film className="h-6 w-6 text-fg-muted" aria-hidden="true" />
+                        <FrameGlyph className="h-9 w-16 text-fg-muted" />
                       )}
                       {demo.duration_sec > 0 && (
                         <span className="absolute right-2 bottom-2 rounded-[var(--radius-sm)] border border-border-strong bg-bg/90 px-1.5 py-0.5 font-mono text-xs tabular-nums text-fg">
