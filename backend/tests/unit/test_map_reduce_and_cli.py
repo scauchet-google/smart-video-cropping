@@ -283,6 +283,18 @@ def _install_fake_stages(
         ]
         return plan.model_copy(update={"segments": updated})
 
+    def apply_subject_clipping_flags(
+        plan: FramingPlan,
+        registry: TrackRegistry,
+        manifest: MediaManifest,
+        *,
+        threshold: float = 0.70,
+        clear_if_resolved: bool = False,
+    ) -> FramingPlan:
+        del registry, manifest, threshold, clear_if_resolved
+        call_log.append("stage3_clip")
+        return plan
+
     def render_video(
         input_path: Path,
         output_path: Path,
@@ -313,7 +325,9 @@ def _install_fake_stages(
     s2v.run_gemini_video_director_with_metrics = (  # type: ignore[attr-defined]
         run_gemini_video_director_with_metrics
     )
+    s3.DEFAULT_SUBJECT_CLIPPED_THRESHOLD = 0.70  # type: ignore[attr-defined]
     s3.solve_framing_plan = solve_framing_plan  # type: ignore[attr-defined]
+    s3.apply_subject_clipping_flags = apply_subject_clipping_flags  # type: ignore[attr-defined]
     s4.render_video = render_video  # type: ignore[attr-defined]
     s4.concat_and_mux_audio = concat_and_mux_audio  # type: ignore[attr-defined]
 
@@ -362,6 +376,7 @@ def test_cli_run_local_option_b_sole_engine(
         "stage0",
         "stage2_video:skip_ai=True:fps=2.0",
         "stage3",
+        "stage3_clip",
         "render:0-None:vo=False",
     ]
     payload = json.loads(capsys.readouterr().out)
@@ -480,3 +495,6 @@ def test_cli_cloud_run_subcommands_map_reduce_flow(
     assert out.is_file()
     assert "reduce:3" in calls
     assert sum(1 for c in calls if c.startswith("render:") and c.endswith("vo=True")) == 3
+    # Subject clipping check runs ONLY in stage2 analysis, NEVER in render-single / render-map.
+    assert calls.count("stage3_clip") == 1
+    assert calls.count("stage3") == 5

@@ -35,7 +35,7 @@ def report_stage0_started(settings: Settings, job_id: str, tenant_id: str) -> No
             tenant_id,
             checkpoint_stage="STAGE0_PROBE",
             progress_pct=10,
-            message="Inspecting video geometry and detecting shot boundaries.",
+            message="Finding shots and checking video dimensions.",
             ensure_status=JobStatus.ANALYZING,
         )
 
@@ -73,10 +73,7 @@ def report_stage2_started(
     model_name: str | None = None,
 ) -> None:
     """Ensure ANALYZING state and emit STAGE2_DIRECTOR 45% SSE event."""
-    if model_name is None or model_name == "gemini-helium":
-        message = "Running Gemini Helium editorial framing direction."
-    else:
-        message = f"Running {model_name} editorial framing direction."
+    payload: dict[str, Any] = {"model": model_name} if model_name else {}
 
     async def _op(repo: JobRepository) -> None:
         await repo.update_stage_progress(
@@ -84,8 +81,9 @@ def report_stage2_started(
             tenant_id,
             checkpoint_stage="STAGE2_DIRECTOR",
             progress_pct=45,
-            message=message,
+            message="Choosing framing for each shot.",
             ensure_status=JobStatus.ANALYZING,
+            payload=payload,
         )
 
     _run_repo_op(settings, _op)
@@ -108,7 +106,7 @@ def report_stage2_chapter_progress(
     ratio = safe_completed_chapters / safe_total_chapters
     progress_pct = max(45, min(85, 45 + int(round(40 * ratio))))
     message = (
-        f"Directed chapter {safe_completed_chapters}/{safe_total_chapters} "
+        f"Choosing framing for section {safe_completed_chapters}/{safe_total_chapters} "
         f"({completed_shots}/{total_shots} shots)."
     )
 

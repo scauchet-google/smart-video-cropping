@@ -12,6 +12,9 @@ import {
   DownloadResponseSchema,
   type EdlResponse,
   EdlResponseSchema,
+  type EdlSolveRequest,
+  type EdlSolveResponse,
+  EdlSolveResponseSchema,
   type EdlUpdateRequest,
   type JobDetail,
   JobDetailSchema,
@@ -244,6 +247,20 @@ export async function updateEdl(
   });
   const etag = response.headers.get("ETag") || `"v${data.edl.edl_version}"`;
   return { data, etag };
+}
+
+export async function solveEdlShot(
+  jobId: string,
+  payload: EdlSolveRequest,
+  signal?: AbortSignal,
+): Promise<EdlSolveResponse> {
+  const { data } = await rawRequest(`/api/v1/jobs/${encodeURIComponent(jobId)}/edl/solve`, {
+    method: "POST",
+    body: payload,
+    schema: EdlSolveResponseSchema,
+    signal,
+  });
+  return data;
 }
 
 export async function triggerRender(

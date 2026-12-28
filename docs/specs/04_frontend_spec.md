@@ -14,7 +14,7 @@ This specification defines the production React single-page application (**Refra
 | Story | Primary Frontend Surface | Key Frontend Capabilities | Canonical API / Transport |
 |---|---|---|---|
 | `US-01` | Guided Ingest (`/new`) | Drag-and-drop & picker validation, client `<video>` pre-flight probe, vertical-input warning, 8 MiB chunked V4 GCS upload with progress/ETA/retry/cancel, zero `window.alert` | `POST /api/v1/jobs`, GCS V4 Resumable PUT, `POST /api/v1/jobs/{id}/upload-complete`, `POST /api/v1/jobs/{id}/cancel` |
-| `US-02` | Guided Ingest (`/new`) | Wired `ContentPreset`, `SmoothingPreset`, `wide_fallback`, `TargetAspect` (`9:16` active; `4:5`/`1:1` disabled preview), `BillingTier`, collapsible Sample Clips drawer | `GET /api/v1/demos`, `POST /api/v1/jobs` (`UPLOAD` or `DEMO` with `demo_id`) |
+| `US-02` | Guided Ingest (`/new`) | Wired `ContentPreset`, collapsed Advanced `SmoothingPreset`, visible Sample Clips shelf with posters; `TargetAspect` locked to `9:16`; `wide_fallback` (`STATIC_CENTER` fallback) and `BillingTier` (`ARCHIVE` processing priority) **Not implemented (hidden in UI; API/DB fields retained for future implementation)** | `GET /api/v1/demos`, `POST /api/v1/jobs` (`UPLOAD` or `DEMO` with `demo_id`) |
 | `US-03` | Unified Reframe Studio (`/job/:jobId`) | 4-stage milestone progress, real shot counts, elapsed timer, Cancel Job, `FAILED` banner + Retry from Failed Stage, reconnectable SSE + polling fallback | `GET /api/v1/jobs/{id}`, `GET /api/v1/jobs/{id}/events` (`Last-Event-ID`), `POST /cancel`, `POST /retry` |
 | `US-04` | Unified Reframe Studio (`/job/:jobId`) | Side-by-side 16:9 `object-contain` source + live 9:16 preview driven by one `<video>` + `requestVideoFrameCallback`, unmutable audio, Social Safe Zones, keyboard shortcuts | `GET /api/v1/jobs/{id}/edl` (`signed_source_url`, `preview_path`) |
 | `US-05` | Unified Reframe Studio (`/job/:jobId`) | Scrubbable SoM thumbnail timeline (`som/{shot_id}.jpg`), `MM:SS.d` timecodes, `FramingMode` pills, target labels, **Needs Review** triage filter + `reviewed` toggle | `GET /api/v1/jobs/{id}/edl` (`signed_thumbnails`, `needs_review`, `review_reasons`) |
@@ -1264,7 +1264,7 @@ Replace `frontend/src/index.css` with the canonical `Lunear` Tailwind v4 theme:
   - Primary **New Reframe** button navigating to `/new`.
 - **Job Row / Card:** Displays SoM thumbnail (or skeleton/video icon if pending), job title, duration (`MM:SS`), `ContentPreset` badge, `JobStatus` badge with semantic color, `v{active_edl_version}` pill, relative `updated_at` timestamp, and row actions:
   - **Open** -> `/job/{id}`
-  - **Duplicate Settings** -> `/new?content_preset=...&smoothing_preset=...&wide_fallback=...&billing_tier=...`
+  - **Duplicate Settings** -> `/new` prefilled with `content_preset` and `smoothing_preset` (always sends default `INTERACTIVE` and `FIT_WIDTH_BLUR_PAD`; does not copy hidden `billing_tier` or `wide_fallback`).
   - **Delete** -> confirmation dialog calling `DELETE /api/v1/jobs/{id}` (disabled while `ANALYZING` or `RENDERING`; handles `409 Conflict` inline).
 - **Empty State:** When total jobs is `0`, display a focused onboarding card explaining the 3-step Air Gap flow (*Upload -> Audit -> Export*) with **Upload Video** (`/new`) and **Try Sample Clip** (`/new?samples=open`) buttons.
 
@@ -1276,10 +1276,10 @@ Replace `frontend/src/index.css` with the canonical `Lunear` Tailwind v4 theme:
   - **Already-Vertical Guard:** If `videoWidth / videoHeight < 1.0`, show an inline warning banner requiring explicit checkbox confirmation before submission.
 - **Framing Intent Configuration (`PresetConfigPanel`):**
   - `ContentPreset` radio cards: `AUTO_DIRECTOR` (default), `SPEAKER_INTERVIEW`, `SPORTS_ACTION`, `SCREEN_DEMO`. Changing `ContentPreset` updates the recommended default `SmoothingPreset` (`SPEAKER_INTERVIEW`/`SCREEN_DEMO` -> `LOCKED`, `AUTO_DIRECTOR` -> `CINEMATIC`, `SPORTS_ACTION` -> `RESPONSIVE`) unless the user manually overrode it.
-  - `SmoothingPreset` segmented control: `LOCKED` | `CINEMATIC` | `RESPONSIVE`.
-  - `WideFallback` toggle: `FIT_WIDTH_BLUR_PAD` (default) | `STATIC_CENTER`.
-  - `TargetAspect` pills: `9:16` (selected), `4:5` & `1:1` (disabled with `"Schema-ready · Coming soon"` tooltip).
-  - `BillingTier` toggle: `INTERACTIVE` (Standard speed, default) | `ARCHIVE` (Lower cost Batch/Flex; visually recommended when probed duration `> 15 min`).
+  - `SmoothingPreset` segmented control inside collapsed **Advanced** disclosure: `LOCKED` ("Still") | `CINEMATIC` ("Smooth") | `RESPONSIVE` ("Fast").
+  - `WideFallback` (`STATIC_CENTER` fallback): **Not implemented (hidden in UI; API/DB fields retained for future implementation)**. UI omits this selector and always sends `FIT_WIDTH_BLUR_PAD`.
+  - `TargetAspect`: Locked to `9:16` in UI (`4:5` and `1:1` hidden until implemented; schema retained).
+  - Processing Priority (`ARCHIVE` billing tier): **Not implemented (hidden in UI; API/DB fields retained for future implementation)**. UI omits this selector and always sends `INTERACTIVE`.
 - **Sample Clips Drawer (`SampleClipsDrawer`):**
   - Collapsible panel fetching `GET /api/v1/demos` on open. Shows archetype badge, duration, and estimated processing time. Submitting a sample clip sends `POST /api/v1/jobs` with `{ source_type: "DEMO", demo_id, ...presets }` — zero client `gs://` URLs.
 - **Upload Lifecycle (`UploadProgressCard`):**

@@ -19,6 +19,8 @@ from app.api.v1.deps import (
     SessionDep,
     SettingsDep,
     StorageDep,
+    ensure_utc,
+    ensure_utc_optional,
     gcs_uri_to_object_path,
 )
 from app.core.config import Settings
@@ -49,8 +51,9 @@ from app.models.contracts import (
     UploadCompleteRequest,
     WideFallback,
 )
-from app.services.demo_catalog import resolve_demo, sample_mime_type
+from app.services.demo_catalog import extract_poster_from_video_path, resolve_demo, sample_mime_type
 from app.services.gcs_signer import MediaStorageService
+from app.services.local_runtime import LocalDiskStorageService
 
 router = APIRouter(tags=["jobs"])
 
@@ -90,8 +93,8 @@ def _to_render_run_summary(row: RenderRunRow | None) -> RenderRunSummary | None:
         duration_ms=row.duration_ms,
         error_code=row.error_code,
         error_message=row.error_message,
-        created_at=row.created_at,
-        completed_at=row.completed_at,
+        created_at=ensure_utc(row.created_at),
+        completed_at=ensure_utc_optional(row.completed_at),
     )
 
 
@@ -109,8 +112,8 @@ def _to_job_summary(row: JobRow) -> JobSummary:
         active_edl_version=row.active_edl_version,
         progress_pct=row.progress_pct,
         thumbnail_url=f"/api/v1/jobs/{row.id}/thumbnail" if row.media_manifest_gcs else None,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
+        created_at=ensure_utc(row.created_at),
+        updated_at=ensure_utc(row.updated_at),
     )
 
 
@@ -143,8 +146,8 @@ def _to_job_detail(
         last_good_render_run=_to_render_run_summary(last_good_run),
         cost_metrics=cost_metrics,
         error=error_detail,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
+        created_at=ensure_utc(row.created_at),
+        updated_at=ensure_utc(row.updated_at),
     )
 
 
@@ -217,7 +220,7 @@ async def create_job(
             status=JobStatus.PENDING_UPLOAD,
             upload_url=signed.upload_url,
             upload_headers=signed.upload_headers,
-            expires_at=signed.expires_at,
+            expires_at=ensure_utc(signed.expires_at),
         )
 
     # DEMO job: resolve strictly via server-allowlisted sample/ catalog.
@@ -318,7 +321,7 @@ async def upload_complete(
             active_workflow_exec=exec_id,
             stage="UPLOAD_VERIFIED",
             progress_pct=5,
-            message="Upload verified; analysis workflow queued.",
+            message="Upload verified; analysis queued.",
         )
     except (InvalidStateTransitionError, ConflictError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -384,17 +387,26 @@ def _extract_cover_from_midpoints_zip(zip_bytes: bytes) -> bytes | None:
         return None
 
 
-def _load_or_extract_thumbnail(storage: MediaStorageService, job_id: str) -> bytes | None:
+def _load_or_extract_thumbnail(
+    storage: MediaStorageService,
+    job_id: str,
+    source_gcs_uri: str | None = None,
+) -> bytes | None:
     thumb_path = f"artifacts/{job_id}/thumbnail.jpg"
     existing = storage.read_bytes(thumb_path)
     if existing:
         return existing
 
+    extracted: bytes | None = None
     midpoints_raw = storage.read_bytes(f"artifacts/{job_id}/midpoints.zip")
-    if not midpoints_raw:
-        return None
+    if midpoints_raw:
+        extracted = _extract_cover_from_midpoints_zip(midpoints_raw)
+    elif source_gcs_uri and isinstance(storage, LocalDiskStorageService):
+        with contextlib.suppress(Exception):
+            local_video = storage.resolve_local_path(gcs_uri_to_object_path(source_gcs_uri))
+            if local_video.is_file():
+                extracted = extract_poster_from_video_path(local_video)
 
-    extracted = _extract_cover_from_midpoints_zip(midpoints_raw)
     if extracted:
         with contextlib.suppress(Exception):
             storage.write_bytes(thumb_path, extracted, content_type="image/jpeg")
@@ -408,13 +420,15 @@ async def get_job_thumbnail(
     repo: RepoDep,
     storage: StorageDep,
 ) -> Response:
-    """Serve a tenant-scoped JPEG cover thumbnail (with lazy midpoints.zip backfill)."""
+    """Serve a tenant-scoped JPEG cover thumbnail (with lazy backfill)."""
     try:
         job = await repo.require_job(job_id, principal.tenant_id)
     except JobNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.") from exc
 
-    jpg_bytes = await asyncio.to_thread(_load_or_extract_thumbnail, storage, job.id)
+    jpg_bytes = await asyncio.to_thread(
+        _load_or_extract_thumbnail, storage, job.id, job.source_gcs_uri
+    )
     if not jpg_bytes:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -561,7 +575,7 @@ async def download_render(
         filename=filename,
         bytes=run_row.output_bytes or 0,
         codec_summary=dict(run_row.codec_summary or {}),
-        expires_at=download_link.expires_at,
+        expires_at=ensure_utc(download_link.expires_at),
     )
 
 
@@ -635,7 +649,7 @@ async def retry_job(
         active_workflow_exec=exec_id,
         stage=resumed_stage,
         progress_pct=0,
-        message=f"Retrying analysis from {resumed_stage}.",
+        message="Retrying analysis.",
     )
     return {
         "job_id": updated.id,

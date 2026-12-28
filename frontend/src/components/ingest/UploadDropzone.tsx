@@ -90,7 +90,7 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
   );
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2">
       <button
         type="button"
         disabled={disabled}
@@ -101,7 +101,7 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
         onDrop={handleDrop}
         aria-describedby={validationError ? "upload-dropzone-error" : "upload-dropzone-hint"}
         className={cn(
-          "group flex w-full flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed px-6 py-10 text-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50",
+          "group flex w-full flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed px-5 py-6 text-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50",
           isDragging
             ? "border-accent bg-accent/10"
             : validationError
@@ -111,26 +111,25 @@ export function UploadDropzone({ disabled = false, onFileSelect }: UploadDropzon
       >
         <div
           className={cn(
-            "mb-4 flex h-12 w-12 items-center justify-center rounded-[var(--radius-md)] border transition-colors duration-150",
+            "mb-2.5 flex h-10 w-10 items-center justify-center rounded-[var(--radius-md)] border transition-colors duration-150",
             isDragging
               ? "border-accent bg-accent text-accent-fg"
               : "border-border-strong bg-surface-elevated text-fg-secondary group-hover:text-fg",
           )}
         >
           {isDragging ? (
-            <FileVideo className="h-6 w-6" aria-hidden="true" />
+            <FileVideo className="h-5 w-5" aria-hidden="true" />
           ) : (
-            <UploadCloud className="h-6 w-6" aria-hidden="true" />
+            <UploadCloud className="h-5 w-5" aria-hidden="true" />
           )}
         </div>
 
         <p className="text-sm font-medium text-fg">
-          {isDragging ? "Drop video file to inspect" : "Drop a 16:9 video or click to browse"}
+          {isDragging ? "Drop video file to add" : "Drop a 16:9 video or click to browse"}
         </p>
-        <p id="upload-dropzone-hint" className="mt-1.5 text-xs text-fg-muted">
+        <p id="upload-dropzone-hint" className="mt-1 text-xs text-fg-muted">
           MP4, MOV, WebM, or MKV · Up to{" "}
-          <span className="font-mono tabular-nums text-fg-secondary">10 GiB</span> · Resumable
-          direct-to-GCS transfer
+          <span className="font-mono tabular-nums text-fg-secondary">10 GiB</span>
         </p>
       </button>
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request
@@ -70,6 +71,18 @@ def get_repository(session: SessionDep) -> JobRepository:
 
 AuthDep = Annotated[AuthPrincipal, Depends(get_auth_principal)]
 RepoDep = Annotated[JobRepository, Depends(get_repository)]
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """Return a timezone-aware UTC datetime (SQLite returns naive datetimes)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def ensure_utc_optional(dt: datetime | None) -> datetime | None:
+    """Return a timezone-aware UTC datetime when present."""
+    return ensure_utc(dt) if dt is not None else None
 
 
 def gcs_uri_to_object_path(gcs_uri: str) -> str:

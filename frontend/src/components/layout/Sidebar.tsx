@@ -18,17 +18,17 @@ const HEALTH_META: Record<
   { label: string; dot: string; text: string }
 > = {
   ready: {
-    label: "API Ready",
+    label: "Connected",
     dot: "bg-status-success",
     text: "text-status-success",
   },
   degraded: {
-    label: "API Degraded",
+    label: "Degraded",
     dot: "bg-status-warning",
     text: "text-status-warning",
   },
   offline: {
-    label: "API Offline",
+    label: "Offline",
     dot: "bg-status-error",
     text: "text-status-error",
   },
@@ -85,7 +85,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
             aria-current={active ? "page" : undefined}
             onClick={() => setMobileOpen(false)}
             className={cn(
-              "relative flex items-center gap-2.5 rounded-[var(--radius-md)] px-2.5 py-2 text-sm font-medium transition-colors duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
+              "relative flex min-h-9 items-center gap-2.5 rounded-[var(--radius-md)] px-2.5 py-2 text-sm font-medium transition-colors duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
               iconOnly && "justify-center px-0",
               active
                 ? "bg-surface-elevated text-fg"
@@ -111,9 +111,9 @@ export function Sidebar({ compact = false }: SidebarProps) {
 
   const renderHealthStatus = (iconOnly: boolean) => (
     <div
-      title={healthLoaded ? healthInfo.label : "Checking API status"}
+      title={healthLoaded ? healthInfo.label : "Checking connection"}
       className={cn(
-        "flex items-center gap-2 rounded-[var(--radius-md)] border border-border bg-bg px-2.5 py-2 text-xs",
+        "flex min-h-8 items-center gap-2 rounded-[var(--radius-md)] border border-border bg-bg px-2.5 py-1.5 text-xs",
         iconOnly && "justify-center px-0",
       )}
     >
@@ -125,9 +125,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
         aria-hidden="true"
       />
       {!iconOnly && (
-        <span
-          className={cn("font-mono text-[11px]", healthLoaded ? healthInfo.text : "text-fg-muted")}
-        >
+        <span className={cn("font-mono text-xs", healthLoaded ? healthInfo.text : "text-fg-muted")}>
           {healthLoaded ? healthInfo.label : "Checking…"}
         </span>
       )}
@@ -142,7 +140,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
           to="/"
           className="flex items-center gap-2 text-sm font-semibold tracking-tight text-fg"
         >
-          <span className="flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] bg-accent font-mono text-[10px] font-semibold text-accent-fg">
+          <span className="flex h-7 items-center justify-center rounded-[var(--radius-sm)] bg-accent px-1.5 font-mono text-xs font-semibold text-accent-fg">
             9:16
           </span>
           <span>Reframe Studio</span>
@@ -151,7 +149,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
         <div className="flex items-center gap-2">
           <span
             className={cn(
-              "inline-flex items-center gap-1.5 font-mono text-[11px]",
+              "inline-flex items-center gap-1.5 font-mono text-xs",
               healthLoaded ? healthInfo.text : "text-fg-muted",
             )}
           >
@@ -169,7 +167,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
             aria-label={mobileOpen ? "Close navigation menu" : "Open navigation menu"}
             aria-expanded={mobileOpen}
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated p-1.5 text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             {mobileOpen ? (
               <X className="h-4 w-4" aria-hidden="true" />
@@ -198,7 +196,7 @@ export function Sidebar({ compact = false }: SidebarProps) {
         <div
           className={cn(
             "flex h-12 shrink-0 items-center border-b border-border",
-            compact ? "justify-center px-2" : "px-4",
+            compact ? "justify-center px-1.5" : "px-4",
           )}
         >
           <Link
@@ -206,17 +204,10 @@ export function Sidebar({ compact = false }: SidebarProps) {
             title="Reframe Studio"
             className="flex items-center gap-2.5 text-sm font-semibold tracking-tight text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-accent font-mono text-[10px] font-semibold text-accent-fg">
+            <span className="flex h-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-accent px-1.5 font-mono text-xs font-semibold text-accent-fg">
               9:16
             </span>
-            {!compact && (
-              <span className="flex items-center gap-1.5 truncate">
-                <span>Reframe Studio</span>
-                <span className="rounded-[var(--radius-sm)] border border-border-strong bg-surface-elevated px-1 py-0.5 font-mono text-[10px] text-fg-muted">
-                  V3
-                </span>
-              </span>
-            )}
+            {!compact && <span className="truncate">Reframe Studio</span>}
           </Link>
         </div>
 

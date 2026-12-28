@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from typing import Annotated, Literal, cast
 
@@ -8,11 +9,44 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.api.v1.deps import AuthDep, RepoDep
+from app.api.v1.deps import AuthDep, RepoDep, ensure_utc
 from app.db.repository import JobNotFoundError, JobRepository
 from app.models.contracts import JobEventPayload, JobStatus
 
 router = APIRouter(tags=["events"])
+
+_HITL_AUDIT_RE = re.compile(r"\bHITL\s+audit\b", re.IGNORECASE)
+_HITL_RE = re.compile(r"\bHITL\b", re.IGNORECASE)
+_AIR_GAP_RE = re.compile(
+    r"\s*(?:over|across(?:\s+the)?)\s+Air\s+Gap\b|\bAir\s+Gap\b", re.IGNORECASE
+)
+_EDL_VERSION_RE = re.compile(r"\bEDL\s+v(\d+)\b", re.IGNORECASE)
+_EDL_WORD_RE = re.compile(r"\bEDL\b")
+_CREATED_STATUS_RE = re.compile(r"^Job created with status ([A-Z_]+)\.?$")
+_RETRY_STAGE_RE = re.compile(r"^Retrying analysis from [A-Z0-9_]+\.?$")
+
+_CREATED_STATUS_MESSAGES: dict[str, str] = {
+    JobStatus.PENDING_UPLOAD.value: "Waiting for upload.",
+    JobStatus.QUEUED_ANALYSIS.value: "Analysis queued.",
+}
+
+
+def _sanitize_event_message(message: str) -> str:
+    """Replace internal system jargon with plain editor-facing progress text."""
+    cleaned = message.strip()
+    created_match = _CREATED_STATUS_RE.match(cleaned)
+    if created_match:
+        return _CREATED_STATUS_MESSAGES.get(created_match.group(1), "Project created.")
+    if _RETRY_STAGE_RE.match(cleaned):
+        return "Retrying analysis."
+    cleaned = _HITL_AUDIT_RE.sub("review", cleaned)
+    cleaned = _HITL_RE.sub("review", cleaned)
+    cleaned = _AIR_GAP_RE.sub("", cleaned)
+    cleaned = _EDL_VERSION_RE.sub(r"version \1", cleaned)
+    cleaned = _EDL_WORD_RE.sub("framing plan", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
 
 TERMINAL_STATUSES: frozenset[str] = frozenset(
     {
@@ -75,9 +109,9 @@ async def stream_job_events(
                         status=JobStatus(ev.status),
                         stage=ev.stage,
                         progress_pct=ev.progress_pct,
-                        message=ev.message,
+                        message=_sanitize_event_message(ev.message),
                         payload=dict(ev.payload or {}),
-                        created_at=ev.created_at,
+                        created_at=ensure_utc(ev.created_at),
                     )
                     data_json = payload.model_dump_json()
                     yield f"id: {ev.seq}\nevent: {ev.event_type}\ndata: {data_json}\n\n"

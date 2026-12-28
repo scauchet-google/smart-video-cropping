@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "@/App";
-import type { JobDetail, JobEventPayload } from "@/api/schemas";
+import type { JobDetail, JobEventPayload, ShotDecision } from "@/api/schemas";
 import { AnalysisProgressPanel } from "@/components/studio/AnalysisProgressPanel";
 import { useStudioStore } from "@/store/useStudioStore";
 
@@ -36,8 +36,8 @@ function makeMediaProfile() {
     target_fps_num: 24,
     target_fps_den: 1,
     video_start_time_sec: 0,
-    duration_sec: 4,
-    total_frames: 96,
+    duration_sec: 6,
+    total_frames: 144,
     pix_fmt: "yuv420p",
     color_primaries: "bt709",
     color_transfer: "bt709",
@@ -53,7 +53,54 @@ function makeMediaProfile() {
   };
 }
 
-function makeEdlPayload(jobId: string, version = 1) {
+function makeEdlPayload(jobId: string, version = 1, overrides?: { segments?: ShotDecision[] }) {
+  const defaultSegments: ShotDecision[] = [
+    {
+      segment_id: "seg_0001",
+      shot_id: "shot_0001",
+      start_frame: 0,
+      end_frame: 48,
+      start_time: 0,
+      end_time: 2,
+      framing_mode: "TRACK_SUBJECT",
+      smoothing_preset: "CINEMATIC",
+      primary_track_id: 1,
+      secondary_track_id: null,
+      grounded_roi: null,
+      manual_keyframes: [],
+      blur_intensity: 0.7,
+      protected_text_boxes: [],
+      confidence: 0.94,
+      needs_review: true,
+      review_reasons: ["subject_clipped"],
+      reviewed: false,
+      rationale: "Tracks main speaker.",
+      preview_path: [{ frame_idx: 0, time_sec: 0, cx: 0.5, cy: 0.5, w_norm: 0.3164, h_norm: 1 }],
+    },
+    {
+      segment_id: "seg_0002",
+      shot_id: "shot_0002",
+      start_frame: 48,
+      end_frame: 96,
+      start_time: 2,
+      end_time: 4,
+      framing_mode: "FIT_WIDTH_BLUR_PAD",
+      smoothing_preset: "LOCKED",
+      primary_track_id: null,
+      secondary_track_id: null,
+      grounded_roi: null,
+      manual_keyframes: [],
+      blur_intensity: 0.7,
+      protected_text_boxes: [],
+      confidence: 0.96,
+      needs_review: false,
+      review_reasons: [],
+      reviewed: true,
+      rationale: "Preserves end card.",
+      preview_path: [{ frame_idx: 48, time_sec: 2, cx: 0.5, cy: 0.5, w_norm: 1, h_norm: 1 }],
+    },
+  ];
+
   return {
     edl: {
       schema_version: "3.0",
@@ -64,69 +111,33 @@ function makeEdlPayload(jobId: string, version = 1) {
       smoothing_preset: "CINEMATIC",
       wide_fallback: "FIT_WIDTH_BLUR_PAD",
       source_model: "gemini-4-hydrogen",
-      segments: [
-        {
-          segment_id: "seg_0001",
-          shot_id: "shot_0001",
-          start_frame: 0,
-          end_frame: 48,
-          start_time: 0,
-          end_time: 2,
-          framing_mode: "TRACK_SUBJECT",
-          smoothing_preset: "CINEMATIC",
-          primary_track_id: 1,
-          secondary_track_id: null,
-          grounded_roi: null,
-          manual_keyframes: [],
-          blur_intensity: 0.7,
-          protected_text_boxes: [],
-          confidence: 0.94,
-          needs_review: true,
-          review_reasons: ["low_confidence"],
-          reviewed: false,
-          rationale: "Tracks main speaker.",
-          preview_path: [
-            { frame_idx: 0, time_sec: 0, cx: 0.5, cy: 0.5, w_norm: 0.3164, h_norm: 1 },
-          ],
-        },
-        {
-          segment_id: "seg_0002",
-          shot_id: "shot_0002",
-          start_frame: 48,
-          end_frame: 96,
-          start_time: 2,
-          end_time: 4,
-          framing_mode: "FIT_WIDTH_BLUR_PAD",
-          smoothing_preset: "LOCKED",
-          primary_track_id: null,
-          secondary_track_id: null,
-          grounded_roi: null,
-          manual_keyframes: [],
-          blur_intensity: 0.7,
-          protected_text_boxes: [],
-          confidence: 0.96,
-          needs_review: false,
-          review_reasons: [],
-          reviewed: true,
-          rationale: "Preserves end card.",
-          preview_path: [{ frame_idx: 48, time_sec: 2, cx: 0.5, cy: 0.5, w_norm: 1, h_norm: 1 }],
-        },
-      ],
+      segments: overrides?.segments ?? defaultSegments,
     },
     track_summaries: [
       {
         track_id: 1,
         shot_id: "shot_0001",
         kind: "FACE",
-        label: "speaker",
+        label: "speaker_one",
         confidence: 0.95,
         mean_speaking_score: 0.85,
+        frames: [],
+      },
+      {
+        track_id: 2,
+        shot_id: "shot_0001",
+        kind: "PERSON",
+        label: "guest_two",
+        confidence: 0.9,
+        mean_speaking_score: 0.2,
         frames: [],
       },
     ],
     media_profile: makeMediaProfile(),
     signed_source_url: "https://storage.googleapis.com/fsa-smart-crop/raw/t/j/source.mp4",
     signed_thumbnails: {},
+    thumbnail_sheets: [],
+    shot_thumbnail_tiles: {},
     expires_at: NOW_ISO,
   };
 }
@@ -139,7 +150,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     useStudioStore.getState().resetStudio();
     fetchMock.mockReset();
     vi.stubGlobal("fetch", fetchMock);
-    // jsdom does not implement HTMLDialogElement.showModal / close natively
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     if (!HTMLDialogElement.prototype.showModal) {
       HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
         this.setAttribute("open", "");
@@ -153,10 +164,11 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it("renders ProjectsDashboard, filters jobs, and deletes via native ConfirmDialog", async () => {
+  it("renders ProjectsDashboard with editor labels, filters jobs, and deletes via ConfirmDialog", async () => {
     const user = userEvent.setup();
     let jobs = [
       {
@@ -199,13 +211,14 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     );
 
     expect(await screen.findByText("For Bigger Fun")).toBeInTheDocument();
-    expect(screen.getByText("Resume Audit")).toBeInTheDocument();
-    expect(screen.getByText("v1")).toBeInTheDocument();
+    expect(screen.getByText("Review")).toBeInTheDocument();
+    expect(screen.queryByText("Resume Audit")).not.toBeInTheDocument();
+    expect(screen.getByText("Version 1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh projects" })).toBeInTheDocument();
 
-    // Open native <dialog> delete confirmation and confirm
     await user.click(screen.getByRole("button", { name: "Delete For Bigger Fun" }));
     expect(await screen.findByText("Delete project?")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Delete Project" }));
+    await user.click(screen.getByRole("button", { name: "Delete project" }));
 
     await waitFor(() => {
       expect(screen.queryByText("For Bigger Fun")).not.toBeInTheDocument();
@@ -213,14 +226,36 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     expect(screen.getByText("No reframing projects yet")).toBeInTheDocument();
   });
 
-  it("validates files in NewJobPage dropzone and launches allowlisted sample clips", async () => {
+  it("hides non-functional setup options and always sends INTERACTIVE + FIT_WIDTH_BLUR_PAD for sample, upload, and duplicated Archive jobs (Item 5 & 14)", async () => {
     const user = userEvent.setup({ applyAccept: false });
-    let createdDemo = false;
+    const createdPayloads: Array<Record<string, unknown>> = [];
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
       const method = init?.method ?? "GET";
       if (url.endsWith("/readyz")) return jsonResp({ status: "ready", db: "ok" });
+      if (url.startsWith("/api/v1/jobs") && method === "GET" && !url.includes("job-")) {
+        return jsonResp({
+          items: [
+            {
+              job_id: "job-archive-old",
+              title: "Legacy Archive Clip",
+              status: "COMPLETED",
+              content_preset: "SPORTS_ACTION",
+              smoothing_preset: "RESPONSIVE",
+              wide_fallback: "STATIC_CENTER",
+              target_aspect: "9:16",
+              billing_tier: "ARCHIVE",
+              duration_sec: 45,
+              active_edl_version: 1,
+              progress_pct: 100,
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+            },
+          ],
+          next_cursor: null,
+        });
+      }
       if (url.endsWith("/api/v1/demos")) {
         return jsonResp({
           demos: [
@@ -230,15 +265,35 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
               archetype: "Broadcast",
               duration_sec: 60,
               est_seconds: 120,
+              thumbnail_url: "/api/v1/demos/for_bigger_fun/thumbnail",
             },
           ],
         });
       }
       if (url === "/api/v1/jobs" && method === "POST") {
-        createdDemo = true;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createdPayloads.push(body);
+        if (body.source_type === "UPLOAD") {
+          return jsonResp(
+            {
+              job_id: "job-up-1",
+              status: "PENDING_UPLOAD",
+              upload_url: "/api/v1/uploads/job-up-1",
+              upload_headers: { "Content-Type": "video/mp4" },
+              expires_at: NOW_ISO,
+            },
+            201,
+          );
+        }
         return jsonResp({ job_id: "job-demo-9", status: "QUEUED_ANALYSIS" }, 202);
       }
-      if (url === "/api/v1/jobs/job-demo-9" && method === "GET") {
+      if (url === "/api/v1/uploads/job-up-1" && method === "PUT") {
+        return new Response(null, { status: 200 });
+      }
+      if (url === "/api/v1/jobs/job-up-1/upload-complete" && method === "POST") {
+        return jsonResp({ job_id: "job-up-1", status: "QUEUED_ANALYSIS" }, 200);
+      }
+      if (url.startsWith("/api/v1/jobs/job-") && method === "GET") {
         return jsonResp({
           job_id: "job-demo-9",
           title: "For Bigger Fun",
@@ -255,40 +310,155 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
         });
       }
       if (url.endsWith("/events")) {
-        return new Response(null, { status: 404 });
+        return new Response(null, { status: 503 });
       }
       return jsonResp({ detail: "Not found" }, 404);
     });
 
-    const { container } = render(
-      <MemoryRouter initialEntries={["/new?samples=1"]}>
+    // 1. Duplicate an old Archive / STATIC_CENTER job from Dashboard -> lands on /new
+    const { container, unmount } = render(
+      <MemoryRouter initialEntries={["/"]}>
         <App />
       </MemoryRouter>,
     );
 
-    // Reject unsupported text file on file input
-    const fileInput = container.querySelector('input[type="file"]');
+    expect(await screen.findByText("Legacy Archive Clip")).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Duplicate settings from Legacy Archive Clip" }),
+    );
+
+    expect(await screen.findByText("What kind of video is this?")).toBeInTheDocument();
+    // Verify hidden options are absent
+    expect(screen.queryByText(/Processing Priority/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Wide \/ Untracked/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("Archive")).not.toBeInTheDocument();
+    expect(screen.queryByText("4:5")).not.toBeInTheDocument();
+    expect(screen.queryByText("1:1")).not.toBeInTheDocument();
+
+    // Launch sample clip from duplicated Archive state -> must still send INTERACTIVE + FIT_WIDTH_BLUR_PAD
+    expect(await screen.findByText("For Bigger Fun")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Run For Bigger Fun" }));
+
+    await waitFor(() => {
+      expect(createdPayloads.length).toBe(1);
+    });
+    expect(createdPayloads[0]).toMatchObject({
+      source_type: "DEMO",
+      billing_tier: "INTERACTIVE",
+      wide_fallback: "FIT_WIDTH_BLUR_PAD",
+      target_aspect: "9:16",
+    });
+
+    unmount();
+
+    // 2. Fresh /new page: rejects bad file, then launches valid sample & checks dropzone validation
+    const view2 = render(
+      <MemoryRouter initialEntries={["/new?samples=1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+    const fileInput = view2.container.querySelector('input[type="file"]');
     expect(fileInput).not.toBeNull();
     const badFile = new File(["hello"], "notes.txt", { type: "text/plain" });
     await user.upload(fileInput as HTMLInputElement, badFile);
     expect(await screen.findByRole("alert")).toHaveTextContent(/Unsupported file format/i);
 
-    // Sample clips drawer fetched demos and launches a DEMO job
-    expect(await screen.findByText("For Bigger Fun")).toBeInTheDocument();
-    const launchBtn = screen.getByRole("button", { name: "Run" });
-    await user.click(launchBtn);
+    // Select a valid MP4 file -> Title auto-fills & Start sends INTERACTIVE + FIT_WIDTH_BLUR_PAD
+    const goodFile = new File(["fake-mp4"], "keynote_clip.mp4", { type: "video/mp4" });
+    await user.upload(fileInput as HTMLInputElement, goodFile);
+    const titleInput = await screen.findByLabelText("Title");
+    expect(titleInput).toHaveValue("keynote_clip");
 
+    await user.click(screen.getByRole("button", { name: /^Start$/i }));
     await waitFor(() => {
-      expect(createdDemo).toBe(true);
+      expect(createdPayloads.length).toBe(2);
     });
+    expect(createdPayloads[1]).toMatchObject({
+      source_type: "UPLOAD",
+      title: "keynote_clip",
+      billing_tier: "INTERACTIVE",
+      wide_fallback: "FIT_WIDTH_BLUR_PAD",
+      target_aspect: "9:16",
+    });
+    void container;
   });
 
-  it("edits EDL with If-Match conflict recovery, saves v2, triggers Air Gap render, and switches Export <-> Edit", async () => {
+  it("handles review queue flow, keyboard shortcuts (1-3, Enter, E), auto-save once at end, conflict recovery, and render warning (Items 6, 13, 15)", async () => {
     const user = userEvent.setup();
     let putCalls = 0;
+    let renderCalls = 0;
     let renderIdempotencyHeader: string | null = null;
     let currentStatus: "AWAITING_AUDIT" | "COMPLETED" = "AWAITING_AUDIT";
     let currentVersion = 1;
+
+    const twoFlaggedSegments: ShotDecision[] = [
+      {
+        segment_id: "seg_0001",
+        shot_id: "shot_0001",
+        start_frame: 0,
+        end_frame: 48,
+        start_time: 0,
+        end_time: 2,
+        framing_mode: "TRACK_SUBJECT",
+        smoothing_preset: "CINEMATIC",
+        primary_track_id: 1,
+        secondary_track_id: null,
+        grounded_roi: null,
+        manual_keyframes: [],
+        blur_intensity: 0.7,
+        protected_text_boxes: [],
+        confidence: 0.91,
+        needs_review: true,
+        review_reasons: ["subject_clipped"],
+        reviewed: false,
+        rationale: "Frames main speaker.",
+        preview_path: [{ frame_idx: 0, time_sec: 0, cx: 0.5, cy: 0.5, w_norm: 0.3164, h_norm: 1 }],
+      },
+      {
+        segment_id: "seg_0002",
+        shot_id: "shot_0002",
+        start_frame: 48,
+        end_frame: 96,
+        start_time: 2,
+        end_time: 4,
+        framing_mode: "TRACK_SUBJECT",
+        smoothing_preset: "CINEMATIC",
+        primary_track_id: 1,
+        secondary_track_id: null,
+        grounded_roi: null,
+        manual_keyframes: [],
+        blur_intensity: 0.7,
+        protected_text_boxes: [],
+        confidence: 0.85,
+        needs_review: true,
+        review_reasons: ["director_flagged_review"],
+        reviewed: false,
+        rationale: "Uncertain framing.",
+        preview_path: [{ frame_idx: 48, time_sec: 2, cx: 0.5, cy: 0.5, w_norm: 0.3164, h_norm: 1 }],
+      },
+      {
+        segment_id: "seg_0003",
+        shot_id: "shot_0003",
+        start_frame: 96,
+        end_frame: 144,
+        start_time: 4,
+        end_time: 6,
+        framing_mode: "FIT_WIDTH_BLUR_PAD",
+        smoothing_preset: "LOCKED",
+        primary_track_id: null,
+        secondary_track_id: null,
+        grounded_roi: null,
+        manual_keyframes: [],
+        blur_intensity: 0.7,
+        protected_text_boxes: [],
+        confidence: 0.98,
+        needs_review: false,
+        review_reasons: [],
+        reviewed: true,
+        rationale: "Wide slide.",
+        preview_path: [{ frame_idx: 96, time_sec: 4, cx: 0.5, cy: 0.5, w_norm: 1, h_norm: 1 }],
+      },
+    ];
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input);
@@ -316,7 +486,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
                   status: "COMPLETED",
                   task_count: 1,
                   output_bytes: 5_000_000,
-                  codec_summary: { resolution: "1080x1920", video_codec: "h264" },
+                  codec_summary: { width: 1080, height: 1920, video: "h264", audio: "aac" },
                   created_at: NOW_ISO,
                   completed_at: NOW_ISO,
                 }
@@ -325,20 +495,46 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
           updated_at: NOW_ISO,
         });
       }
-      if (url.startsWith("/api/v1/jobs/job-edl-1/edl") && method === "GET") {
-        return jsonResp(makeEdlPayload("job-edl-1", currentVersion), 200, {
-          ETag: `"v${currentVersion}"`,
+      if (url.startsWith("/api/v1/jobs/job-edl-1/edl/solve") && method === "POST") {
+        return jsonResp({
+          segment_id: "seg_0001",
+          preview_path: [
+            { frame_idx: 0, time_sec: 0, cx: 0.4, cy: 0.5, w_norm: 0.3164, h_norm: 1 },
+          ],
         });
+      }
+      if (url.startsWith("/api/v1/jobs/job-edl-1/edl") && method === "GET") {
+        return jsonResp(
+          makeEdlPayload("job-edl-1", currentVersion, { segments: twoFlaggedSegments }),
+          200,
+          { ETag: `"v${currentVersion}"` },
+        );
       }
       if (url === "/api/v1/jobs/job-edl-1/edl" && method === "PUT") {
         putCalls += 1;
         if (putCalls === 1) {
           return jsonResp({ detail: "Stale If-Match" }, 409);
         }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          segments: Array<{
+            segment_id: string;
+            reviewed: boolean;
+            framing_mode: ShotDecision["framing_mode"];
+          }>;
+        };
+        const updatedSegments = twoFlaggedSegments.map((seg) => {
+          const patch = body.segments.find((p) => p.segment_id === seg.segment_id);
+          return patch
+            ? { ...seg, reviewed: patch.reviewed, framing_mode: patch.framing_mode }
+            : seg;
+        });
         currentVersion = 2;
-        return jsonResp(makeEdlPayload("job-edl-1", 2), 200, { ETag: '"v2"' });
+        return jsonResp(makeEdlPayload("job-edl-1", 2, { segments: updatedSegments }), 200, {
+          ETag: '"v2"',
+        });
       }
       if (url === "/api/v1/jobs/job-edl-1/render" && method === "POST") {
+        renderCalls += 1;
         const hdrs = init?.headers as Record<string, string>;
         renderIdempotencyHeader = hdrs["Idempotency-Key"] ?? null;
         currentStatus = "COMPLETED";
@@ -350,7 +546,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
           download_url: "https://storage.googleapis.com/fsa-smart-crop/out.mp4?dl=1",
           filename: "Keynote_Reframe_9x16_v2.mp4",
           bytes: 5_000_000,
-          codec_summary: { resolution: "1080x1920", video_codec: "h264" },
+          codec_summary: { width: 1080, height: 1920, video: "h264", audio: "aac" },
           expires_at: NOW_ISO,
         });
       }
@@ -363,36 +559,192 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
       </MemoryRouter>,
     );
 
+    // Opens directly in Review queue on Shot 1 with plain review reason and progress
     expect(await screen.findByText("Keynote Reframe")).toBeInTheDocument();
-    expect(await screen.findByText("Shot Inspector")).toBeInTheDocument();
+    expect(await screen.findByText("Review queue")).toBeInTheDocument();
+    expect(screen.getByText("The crop cuts the subject")).toBeInTheDocument();
+    expect(screen.getByText("0 of 2 reviewed")).toBeInTheDocument();
+    expect(screen.queryByText(/subject_clipped/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\bEDL\b/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Progress/i)).not.toBeInTheDocument();
 
-    // Mutate shot 1 mode to Blur Pad -> triggers dirty state
-    await user.click(screen.getByRole("button", { name: "Blur Pad" }));
-    const saveBtn = screen.getByRole("button", { name: "Save EDL Draft" });
-    expect(saveBtn).toBeEnabled();
+    // Item 13: Clicking Render while 2 flagged shots remain opens ConfirmDialog
+    await user.click(screen.getByRole("button", { name: /^Render$/i }));
+    expect(await screen.findByText("2 flagged shots are not reviewed")).toBeInTheDocument();
+    expect(screen.getByText("You can render now, or check them first.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Review 2 shots" }));
+    expect(renderCalls).toBe(0);
 
-    // First Save simulates HTTP 409 conflict -> displays conflict banner + Reload Latest EDL
-    await user.click(saveBtn);
-    expect(await screen.findByRole("button", { name: "Reload Latest EDL" })).toBeInTheDocument();
-
-    // Second Save succeeds -> ETag v2
-    await user.click(screen.getByRole("button", { name: "Save EDL Draft" }));
+    // Item 6 keyboard flow: press '2' to pick "Show full width", then 'E' to toggle Adjust, then 'E' to close
+    fireEvent.keyDown(window, { key: "2" });
     await waitFor(() => {
-      expect(screen.getByText("EDL v2")).toBeInTheDocument();
+      expect(useStudioStore.getState().edl?.segments[0].framing_mode).toBe("FIT_WIDTH_BLUR_PAD");
     });
 
-    // Click primary Render CTA -> sends Idempotency-Key and lands on Export tab
-    await user.click(screen.getByRole("button", { name: "Render 9:16 MP4" }));
+    fireEvent.keyDown(window, { key: "e" });
+    expect(await screen.findByRole("button", { name: "Full width" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "e" });
+
+    // Press Enter to approve Shot 1 and advance to Shot 2 (NO save triggered yet!)
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(await screen.findByText("1 of 2 reviewed")).toBeInTheDocument();
+    expect(screen.getByText("The AI is unsure about this shot")).toBeInTheDocument();
+    expect(putCalls).toBe(0);
+
+    // Pause queue by switching to All shots and clicking unflagged Shot 3 -> Back to queue appears
+    await user.click(screen.getByRole("button", { name: /All shots/i }));
+    await user.click(screen.getByRole("button", { name: /Shot 3/i }));
+    const backToQueueBtn = await screen.findByRole("button", { name: "Back to queue" });
+    await user.click(backToQueueBtn);
+    expect(await screen.findByText("The AI is unsure about this shot")).toBeInTheDocument();
+
+    // Approve Shot 2 -> finishes queue and triggers auto-save ONCE; first PUT returns 409 conflict
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(await screen.findByText("All flagged shots reviewed")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Load the latest version" }),
+    ).toBeInTheDocument();
+    expect(putCalls).toBe(1);
+
+    // Manual Save retries and succeeds -> Version 2
+    await user.click(screen.getByRole("button", { name: /^Save$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Version 2")).toBeInTheDocument();
+    });
+
+    // With 0 unreviewed flagged shots, Render triggers immediately with NO warning dialog
+    await user.click(screen.getByRole("button", { name: /^Render$/i }));
     await waitFor(() => {
       expect(renderIdempotencyHeader).not.toBeNull();
     });
+    expect(screen.queryByText(/flagged shots are not reviewed/i)).not.toBeInTheDocument();
 
-    // Export tab shows Back to Edit (Air Gap) and Download button
-    const backToEdit = await screen.findByRole("button", { name: /Back to Edit/i });
+    // Lands on Export comparison with "Back to edit" and real codec details
+    const backToEdit = await screen.findByRole("button", { name: /Back to edit/i });
     expect(screen.getByRole("button", { name: /Download 9:16 MP4/i })).toBeInTheDocument();
+    expect(screen.getByText(/1080×1920 · H\.264 · AAC/i)).toBeInTheDocument();
 
     await user.click(backToEdit);
-    expect(await screen.findByText("Shot Inspector")).toBeInTheDocument();
+    expect(await screen.findByText("Shot inspector")).toBeInTheDocument();
+  });
+
+  it("enforces Item 10 Space/Tab semantics and Item 18 slim render bar in Edit view", async () => {
+    const user = userEvent.setup();
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockImplementation(() => Promise.resolve());
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "pause")
+      .mockImplementation(() => undefined);
+
+    const noFlaggedSegments: ShotDecision[] = [
+      {
+        segment_id: "seg_0001",
+        shot_id: "shot_0001",
+        start_frame: 0,
+        end_frame: 48,
+        start_time: 0,
+        end_time: 2,
+        framing_mode: "FIT_WIDTH_BLUR_PAD",
+        smoothing_preset: "CINEMATIC",
+        primary_track_id: null,
+        secondary_track_id: null,
+        grounded_roi: null,
+        manual_keyframes: [],
+        blur_intensity: 0.7,
+        protected_text_boxes: [],
+        confidence: 0.96,
+        needs_review: false,
+        review_reasons: [],
+        reviewed: false,
+        rationale: "Wide establishing shot.",
+        preview_path: [{ frame_idx: 0, time_sec: 0, cx: 0.5, cy: 0.5, w_norm: 1, h_norm: 1 }],
+      },
+    ];
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/readyz")) return jsonResp({ status: "ready", db: "ok" });
+      if (url === "/api/v1/jobs/job-render-1") {
+        return jsonResp({
+          job_id: "job-render-1",
+          title: "Live Render Edit",
+          status: "RENDERING",
+          content_preset: "AUTO_DIRECTOR",
+          smoothing_preset: "CINEMATIC",
+          wide_fallback: "FIT_WIDTH_BLUR_PAD",
+          target_aspect: "9:16",
+          billing_tier: "INTERACTIVE",
+          progress_pct: 45,
+          checkpoint_stage: "STAGE4_RENDER",
+          active_edl_version: 2,
+          latest_render_run: {
+            id: "run-2",
+            edl_version: 2,
+            target_aspect: "9:16",
+            smoothing_preset: "CINEMATIC",
+            status: "RENDERING",
+            task_count: 1,
+            codec_summary: {},
+            created_at: NOW_ISO,
+          },
+          created_at: NOW_ISO,
+          updated_at: NOW_ISO,
+        });
+      }
+      if (url.startsWith("/api/v1/jobs/job-render-1/edl")) {
+        return jsonResp(makeEdlPayload("job-render-1", 2, { segments: noFlaggedSegments }), 200, {
+          ETag: '"v2"',
+        });
+      }
+      if (url.endsWith("/events")) {
+        return new Response(null, { status: 503 });
+      }
+      return jsonResp({ detail: "Not found" }, 404);
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/job/job-render-1"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    // Item 18: Edit stays usable during RENDERING with slim top banner & zero Progress tab
+    expect(
+      await screen.findByText("Rendering version 2. New edits go into version 3."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Progress" })).not.toBeInTheDocument();
+    // No flagged shots state message is visible
+    expect(screen.getByText("The AI flagged nothing. Watch once, or render.")).toBeInTheDocument();
+
+    // Item 10A: Tab navigation onto a mode button -> Space lets native button activate, does NOT play video
+    const centerBtn = screen.getByRole("button", { name: "Center" });
+    fireEvent.keyDown(window, { key: "Tab" });
+    centerBtn.focus();
+    const spaceEvent = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    centerBtn.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    expect(playSpy).not.toHaveBeenCalled();
+
+    // Item 10B: Mouse click on a button -> Space toggles play/pause!
+    fireEvent.pointerDown(centerBtn);
+    await user.click(centerBtn);
+    expect(useStudioStore.getState().edl?.segments[0].framing_mode).toBe("STATIC_CENTER");
+    fireEvent.keyDown(centerBtn, { key: " " });
+    expect(playSpy).toHaveBeenCalledTimes(1);
+
+    // Item 10C: Range slider focused -> Space still toggles play/pause!
+    const timelineSlider = screen.getByLabelText("Video timeline position");
+    timelineSlider.focus();
+    fireEvent.keyDown(timelineSlider, { key: " " });
+    expect(playSpy).toHaveBeenCalledTimes(2);
+
+    playSpy.mockRestore();
+    pauseSpy.mockRestore();
   });
 
   it("renders NotFoundPage for unknown routes", async () => {
@@ -405,7 +757,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
   });
 
-  it("renders Gemini Helium chapter and shot progress cleanly with zero legacy MediaPipe copy in src/", () => {
+  it("renders analysis stage progress in editor language with zero legacy MediaPipe copy in src/", () => {
     const baseJob: JobDetail = {
       job_id: "job-ch-1",
       title: "Long Broadcast",
@@ -446,7 +798,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
 
     const noop = async () => {};
 
-    // 1. Default copy when no events yet
+    // 1. Default copy when no events yet (no "Live SSE" when connected!)
     const { rerender } = render(
       <AnalysisProgressPanel
         job={baseJob}
@@ -458,9 +810,11 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
         onRetry={noop}
       />,
     );
+    expect(screen.getByText("Preparing your video")).toBeInTheDocument();
     expect(
-      screen.getByText("Running Gemini Helium video analysis and editorial direction."),
+      screen.getByText("Finding shots and choosing the best vertical framing."),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/Live SSE/i)).not.toBeInTheDocument();
 
     // 2. Both chapter + shot counters present
     rerender(
@@ -497,12 +851,12 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
     );
     expect(screen.getByText("Chapter 4 / 8 processed")).toBeInTheDocument();
 
-    // 4. Shots-only fallback
+    // 4. Shots-only fallback & Reconnecting badge only when link drops
     rerender(
       <AnalysisProgressPanel
         job={baseJob}
         events={[makeEvent({ completed_shots: 12, total_shots: 30 })]}
-        connectionState="open"
+        connectionState="reconnecting"
         isCancelling={false}
         isRetrying={false}
         onCancel={noop}
@@ -510,6 +864,7 @@ describe("Lunear UI Pages (Dashboard, Guided Ingest, Reframe Studio, 404)", () =
       />,
     );
     expect(screen.getByText("12 / 30 shots processed")).toBeInTheDocument();
+    expect(screen.getByText("Reconnecting")).toBeInTheDocument();
 
     // 5. Static guard: zero legacy MediaPipe references remain anywhere in frontend/src/
     const srcRoot = path.resolve(__dirname, "..");

@@ -935,6 +935,8 @@ def _merge_coarse_metadata_and_tails(
         gaze = float(np.clip(np.interp(rf.frame_idx, cf_idx, cf_gaze), -1.0, 1.0))
         lip = float(_clamp01(float(np.interp(rf.frame_idx, cf_idx, cf_lip))))
         spk = float(_clamp01(float(np.interp(rf.frame_idx, cf_idx, cf_spk))))
+        nearest_idx = int(np.argmin(np.abs(cf_idx - rf.frame_idx)))
+        active_spk = coarse_frames[nearest_idx].active_speaker
         fl = rf.face_landmarks
         if fl is not None:
             fl = fl.model_copy(
@@ -946,6 +948,7 @@ def _merge_coarse_metadata_and_tails(
                     "gaze_dir_x": gaze,
                     "lip_activity": lip,
                     "speaking_score": spk,
+                    "active_speaker": active_spk,
                     "face_landmarks": fl,
                 }
             )

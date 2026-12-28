@@ -9,42 +9,53 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { ApiError, deleteJob, listJobs } from "@/api/client";
+import { ApiError, apiUrl, deleteJob, listJobs } from "@/api/client";
 import type { ContentPreset, JobStatus, JobSummary } from "@/api/schemas";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { JobStatusPill } from "@/components/common/StatusPill";
 import { useToastStore } from "@/components/common/ToastRegion";
 import type { PresetConfig } from "@/components/ingest/PresetSelector";
+import {
+  CONTENT_PRESET_OPTIONS,
+  formatVersionLabel,
+  getContentPresetLabel,
+  getJobPrimaryActionLabel,
+  getJobStatusLabel,
+} from "@/lib/labels";
 import { formatTimecode } from "@/lib/videoSync";
 
-const STATUS_OPTIONS: readonly { value: "" | JobStatus; label: string }[] = [
-  { value: "", label: "All statuses" },
-  { value: "AWAITING_AUDIT", label: "Needs Review" },
-  { value: "ANALYZING", label: "Analyzing" },
-  { value: "RENDERING", label: "Rendering" },
-  { value: "COMPLETED", label: "Ready" },
-  { value: "FAILED", label: "Failed" },
-  { value: "QUEUED_ANALYSIS", label: "Queued Analysis" },
-  { value: "QUEUED_RENDER", label: "Queued Render" },
-  { value: "PENDING_UPLOAD", label: "Pending Upload" },
-  { value: "CANCELLED", label: "Cancelled" },
+const STATUS_FILTER_ORDER: readonly JobStatus[] = [
+  "AWAITING_AUDIT",
+  "ANALYZING",
+  "RENDERING",
+  "COMPLETED",
+  "FAILED",
+  "QUEUED_ANALYSIS",
+  "QUEUED_RENDER",
+  "PENDING_UPLOAD",
+  "CANCELLED",
 ];
 
-const PRESET_LABELS: Record<ContentPreset, string> = {
-  AUTO_DIRECTOR: "Auto-Director",
-  SPEAKER_INTERVIEW: "Speaker / Interview",
-  SPORTS_ACTION: "Sports / Action",
-  SCREEN_DEMO: "Screen Demo",
-};
-
-const ACTIVE_STATUSES = new Set<JobStatus>([
+const ACTIVE_POLL_STATUSES = new Set<JobStatus>([
+  "PENDING_UPLOAD",
   "QUEUED_ANALYSIS",
   "ANALYZING",
   "QUEUED_RENDER",
   "RENDERING",
 ]);
+
+const RUNNING_STATUSES = new Set<JobStatus>([
+  "QUEUED_ANALYSIS",
+  "ANALYZING",
+  "QUEUED_RENDER",
+  "RENDERING",
+]);
+
+const DEFAULT_PAGE_LIMIT = 24;
+const MAX_API_LIMIT = 100;
+const AUTO_REFRESH_INTERVAL_MS = 10_000;
 
 function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
@@ -70,6 +81,7 @@ export function ProjectsDashboard() {
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,6 +94,11 @@ export function ProjectsDashboard() {
   const [deleting, setDeleting] = useState(false);
   const [failedThumbs, setFailedThumbs] = useState<ReadonlySet<string>>(() => new Set());
 
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = jobs.length;
+
+  const silentAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedQuery(searchQuery.trim());
@@ -90,19 +107,31 @@ export function ProjectsDashboard() {
   }, [searchQuery]);
 
   const fetchPage = useCallback(
-    async (cursor: string | null, append: boolean, signal?: AbortSignal) => {
-      if (append) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
+    async (
+      cursor: string | null,
+      append: boolean,
+      signal?: AbortSignal,
+      options?: { silent?: boolean; limit?: number },
+    ) => {
+      const silent = options?.silent ?? false;
+      const limit = options?.limit ?? DEFAULT_PAGE_LIMIT;
+
+      if (!silent) {
+        if (append) {
+          setLoadingMore(true);
+        } else if (loadedCountRef.current > 0) {
+          setRefreshing(true);
+        } else {
+          setLoading(true);
+        }
+        setError(null);
       }
-      setError(null);
 
       try {
         const res = await listJobs(
           {
             cursor,
-            limit: 24,
+            limit,
             status: statusFilter || null,
             contentPreset: presetFilter || null,
             q: debouncedQuery || null,
@@ -111,34 +140,103 @@ export function ProjectsDashboard() {
         );
         setJobs((prev) => (append ? [...prev, ...res.items] : res.items));
         setNextCursor(res.next_cursor ?? null);
+        if (silent) {
+          setError(null);
+        }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        if (err instanceof ApiError && err.status === 401) {
-          setError("Authentication required. Sign in through Cloud IAP or OIDC and retry.");
-        } else {
-          setError(err instanceof Error ? err.message : "Failed to load projects.");
+        if (!silent) {
+          if (err instanceof ApiError && err.status === 401) {
+            setError("Your session expired. Reload the page to sign in again.");
+          } else {
+            setError(err instanceof Error ? err.message : "Could not load projects.");
+          }
         }
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (!silent) {
+          setLoading(false);
+          setRefreshing(false);
+          setLoadingMore(false);
+        }
       }
     },
     [statusFilter, presetFilter, debouncedQuery],
   );
 
+  // Initial load and filter changes
   useEffect(() => {
     const controller = new AbortController();
     void fetchPage(null, false, controller.signal);
     return () => controller.abort();
   }, [fetchPage]);
 
+  const silentRefresh = useCallback(() => {
+    silentAbortRef.current?.abort();
+    const controller = new AbortController();
+    silentAbortRef.current = controller;
+    const limit = Math.min(MAX_API_LIMIT, Math.max(DEFAULT_PAGE_LIMIT, loadedCountRef.current));
+    void fetchPage(null, false, controller.signal, { silent: true, limit });
+  }, [fetchPage]);
+
+  const hasActiveJobs = useMemo(
+    () => jobs.some((job) => ACTIVE_POLL_STATUSES.has(job.status)),
+    [jobs],
+  );
+
+  // Auto-refresh every 10s while any visible job is active and tab is visible;
+  // also silently refresh once whenever the browser tab becomes visible again.
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    const clearPoll = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPollIfNeeded = () => {
+      clearPoll();
+      if (hasActiveJobs && document.visibilityState === "visible") {
+        timer = setInterval(() => {
+          if (document.visibilityState === "visible") {
+            silentRefresh();
+          }
+        }, AUTO_REFRESH_INTERVAL_MS);
+      }
+    };
+
+    startPollIfNeeded();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        silentRefresh();
+        startPollIfNeeded();
+      } else {
+        clearPoll();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearPoll();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      silentAbortRef.current?.abort();
+    };
+  }, [hasActiveJobs, silentRefresh]);
+
+  const handleManualRefresh = () => {
+    const limit = Math.min(MAX_API_LIMIT, Math.max(DEFAULT_PAGE_LIMIT, loadedCountRef.current));
+    void fetchPage(null, false, undefined, { limit });
+  };
+
   const handleDuplicate = (job: JobSummary) => {
     const presetDefaults: PresetConfig = {
       contentPreset: job.content_preset,
       smoothingPreset: job.smoothing_preset,
-      wideFallback: job.wide_fallback,
-      targetAspect: job.target_aspect,
-      billingTier: job.billing_tier,
+      wideFallback: "FIT_WIDTH_BLUR_PAD",
+      targetAspect: "9:16",
+      billingTier: "INTERACTIVE",
     };
     navigate("/new", { state: { presetDefaults } });
   };
@@ -154,7 +252,7 @@ export function ProjectsDashboard() {
     } catch (err) {
       pushToast(
         "error",
-        err instanceof Error ? err.message : "Unable to delete this job right now.",
+        err instanceof Error ? err.message : "Could not delete this project right now.",
       );
     } finally {
       setDeleting(false);
@@ -164,31 +262,33 @@ export function ProjectsDashboard() {
   const hasFilters = Boolean(debouncedQuery || statusFilter || presetFilter);
 
   return (
-    <div className="mx-auto w-full max-w-[1344px] space-y-6">
+    <div className="mx-auto w-full max-w-[1344px] space-y-5">
       {/* Header */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-fg">Projects</h1>
           <p className="mt-1 text-sm text-fg-muted">
-            Reframe 16:9 broadcast and digital footage into vertical 9:16 deliverables with Air Gap
-            re-rendering.
+            Turn 16:9 videos into vertical 9:16 clips, review shots, and re-render anytime.
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void fetchPage(null, false)}
-            disabled={loading}
-            aria-label="Refresh projects list"
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] border border-border-strong bg-surface px-3 py-2 text-sm font-medium text-fg-secondary transition-colors duration-100 hover:bg-surface-elevated hover:text-fg disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            onClick={handleManualRefresh}
+            disabled={loading || refreshing}
+            title="Refresh projects"
+            aria-label="Refresh projects"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] border border-border-strong bg-surface text-fg-secondary transition-colors duration-100 hover:bg-surface-elevated hover:text-fg disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            Refresh
+            <RefreshCw
+              className={`h-4 w-4 ${loading || refreshing ? "animate-spin" : ""}`}
+              aria-hidden="true"
+            />
           </button>
           <Link
             to="/new"
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] bg-accent px-3.5 py-2 text-sm font-medium text-accent-fg transition-colors duration-150 hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-[var(--radius-md)] bg-accent px-3.5 py-2 text-sm font-medium text-accent-fg transition-colors duration-150 hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             New Reframe
@@ -226,9 +326,10 @@ export function ProjectsDashboard() {
             onChange={(e) => setStatusFilter(e.target.value as "" | JobStatus)}
             className="w-full rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3 py-2 text-sm text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
-            {STATUS_OPTIONS.map((opt) => (
-              <option key={opt.value || "all"} value={opt.value}>
-                {opt.label}
+            <option value="">All statuses</option>
+            {STATUS_FILTER_ORDER.map((status) => (
+              <option key={status} value={status}>
+                {getJobStatusLabel(status)}
               </option>
             ))}
           </select>
@@ -236,7 +337,7 @@ export function ProjectsDashboard() {
 
         <div className="sm:col-span-3">
           <label htmlFor={presetId} className="sr-only">
-            Filter by content preset
+            Filter by video type
           </label>
           <select
             id={presetId}
@@ -244,10 +345,10 @@ export function ProjectsDashboard() {
             onChange={(e) => setPresetFilter(e.target.value as "" | ContentPreset)}
             className="w-full rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3 py-2 text-sm text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
-            <option value="">All presets</option>
-            {(Object.entries(PRESET_LABELS) as [ContentPreset, string][]).map(([val, label]) => (
-              <option key={val} value={val}>
-                {label}
+            <option value="">All video types</option>
+            {CONTENT_PRESET_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
               </option>
             ))}
           </select>
@@ -266,10 +367,10 @@ export function ProjectsDashboard() {
           </div>
           <button
             type="button"
-            onClick={() => void fetchPage(null, false)}
-            className="rounded-[var(--radius-md)] border border-status-error/40 px-3 py-1 text-xs font-medium text-fg hover:bg-surface-elevated"
+            onClick={handleManualRefresh}
+            className="inline-flex min-h-8 items-center rounded-[var(--radius-md)] border border-status-error/40 px-3 py-1 text-xs font-medium text-fg hover:bg-surface-elevated"
           >
-            Retry
+            Try again
           </button>
         </div>
       )}
@@ -295,8 +396,8 @@ export function ProjectsDashboard() {
           </h2>
           <p className="mt-1.5 max-w-md text-sm text-fg-muted">
             {hasFilters
-              ? "Clear or adjust your search and status filters to view other projects."
-              : "Upload a 16:9 broadcast clip or launch a sample clip to generate an editable 9:16 framing plan."}
+              ? "Clear or adjust your search and filters to see other projects."
+              : "Upload a 16:9 video or try a sample clip to create a vertical 9:16 version."}
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
             {hasFilters ? (
@@ -307,25 +408,25 @@ export function ProjectsDashboard() {
                   setStatusFilter("");
                   setPresetFilter("");
                 }}
-                className="rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface"
+                className="min-h-9 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface"
               >
-                Reset Filters
+                Reset filters
               </button>
             ) : (
               <>
                 <Link
                   to="/new"
-                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] bg-accent px-4 py-2 text-sm font-medium text-accent-fg hover:bg-accent-hover"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-[var(--radius-md)] bg-accent px-4 py-2 text-sm font-medium text-accent-fg hover:bg-accent-hover"
                 >
                   <Plus className="h-4 w-4" aria-hidden="true" />
-                  Upload Video
+                  Upload video
                 </Link>
                 <Link
                   to="/new?samples=1"
-                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-4 py-2 text-sm font-medium text-fg hover:bg-surface"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-4 py-2 text-sm font-medium text-fg hover:bg-surface"
                 >
                   <Sparkles className="h-4 w-4 text-status-analyzing" aria-hidden="true" />
-                  Try Sample Clip
+                  Try sample clip
                 </Link>
               </>
             )}
@@ -336,13 +437,8 @@ export function ProjectsDashboard() {
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {jobs.map((job) => {
-              const isRunning = ACTIVE_STATUSES.has(job.status);
-              const primaryActionLabel =
-                job.status === "AWAITING_AUDIT"
-                  ? "Resume Audit"
-                  : job.status === "COMPLETED"
-                    ? "Open & Export"
-                    : "Open Studio";
+              const isRunning = RUNNING_STATUSES.has(job.status);
+              const primaryActionLabel = getJobPrimaryActionLabel(job.status);
 
               return (
                 <article
@@ -356,7 +452,11 @@ export function ProjectsDashboard() {
                   >
                     {job.thumbnail_url && !failedThumbs.has(job.job_id) ? (
                       <img
-                        src={job.thumbnail_url}
+                        src={
+                          job.thumbnail_url.startsWith("/")
+                            ? apiUrl(job.thumbnail_url)
+                            : job.thumbnail_url
+                        }
                         alt={`Thumbnail for ${job.title}`}
                         className="h-full w-full object-cover"
                         loading="lazy"
@@ -375,7 +475,7 @@ export function ProjectsDashboard() {
                     <div className="absolute top-2.5 left-2.5">
                       <JobStatusPill status={job.status} />
                     </div>
-                    <div className="absolute right-2.5 bottom-2.5 rounded-[var(--radius-sm)] border border-border-strong bg-bg/90 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-fg">
+                    <div className="absolute right-2.5 bottom-2.5 rounded-[var(--radius-sm)] border border-border-strong bg-bg/90 px-1.5 py-0.5 font-mono text-xs tabular-nums text-fg">
                       {job.duration_sec !== null && job.duration_sec !== undefined
                         ? formatTimecode(job.duration_sec)
                         : job.target_aspect}
@@ -393,27 +493,29 @@ export function ProjectsDashboard() {
                         >
                           {job.title}
                         </Link>
-                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-muted">
-                          {job.active_edl_version > 0 ? `v${job.active_edl_version}` : "—"}
+                        <span className="shrink-0 font-mono text-xs tabular-nums text-fg-muted">
+                          {job.active_edl_version > 0
+                            ? formatVersionLabel(job.active_edl_version)
+                            : "—"}
                         </span>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
-                        <span className="rounded-[var(--radius-sm)] border border-border bg-surface-elevated px-1.5 py-0.5 text-[11px] text-fg-secondary">
-                          {PRESET_LABELS[job.content_preset]}
+                        <span className="rounded-[var(--radius-sm)] border border-border bg-surface-elevated px-2 py-0.5 text-xs text-fg-secondary">
+                          {getContentPresetLabel(job.content_preset)}
                         </span>
-                        <span className="rounded-[var(--radius-sm)] border border-border bg-bg px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
+                        <span className="rounded-[var(--radius-sm)] border border-border bg-bg px-2 py-0.5 font-mono text-xs tabular-nums text-fg-muted">
                           {job.target_aspect}
                         </span>
-                        <span className="ml-auto font-mono text-[11px] tabular-nums text-fg-muted">
+                        <span className="ml-auto font-mono text-xs tabular-nums text-fg-muted">
                           {formatRelativeTime(job.updated_at)}
                         </span>
                       </div>
 
                       {isRunning && (
                         <div className="space-y-1 pt-1">
-                          <div className="flex items-center justify-between font-mono text-[11px] tabular-nums text-status-analyzing">
-                            <span>{job.status === "RENDERING" ? "Rendering" : "Analyzing"}</span>
+                          <div className="flex items-center justify-between font-mono text-xs tabular-nums text-status-analyzing">
+                            <span>{getJobStatusLabel(job.status)}</span>
                             <span>{job.progress_pct}%</span>
                           </div>
                           <progress
@@ -430,20 +532,20 @@ export function ProjectsDashboard() {
                     <div className="flex items-center justify-between gap-2 border-t border-border pt-3">
                       <Link
                         to={`/job/${encodeURIComponent(job.job_id)}`}
-                        className="rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg transition-colors duration-100 hover:border-accent hover:bg-accent hover:text-accent-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                        className="inline-flex min-h-8 items-center rounded-[var(--radius-md)] border border-border-strong bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg transition-colors duration-100 hover:border-accent hover:bg-accent hover:text-accent-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                       >
                         {primaryActionLabel}
                       </Link>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleDuplicate(job)}
-                          title="Duplicate preset settings for a new job"
+                          title="Use these settings for a new project"
                           aria-label={`Duplicate settings from ${job.title}`}
-                          className="rounded-[var(--radius-md)] border border-border bg-bg p-1.5 text-fg-muted transition-colors duration-100 hover:border-border-strong hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-border bg-bg text-fg-muted transition-colors duration-100 hover:border-border-strong hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                         >
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Copy className="h-4 w-4" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
@@ -455,9 +557,9 @@ export function ProjectsDashboard() {
                               : "Delete project"
                           }
                           aria-label={`Delete ${job.title}`}
-                          className="rounded-[var(--radius-md)] border border-border bg-bg p-1.5 text-fg-muted transition-colors duration-100 hover:border-status-error/40 hover:text-status-error disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] border border-border bg-bg text-fg-muted transition-colors duration-100 hover:border-status-error/40 hover:text-status-error disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
@@ -473,10 +575,10 @@ export function ProjectsDashboard() {
                 type="button"
                 disabled={loadingMore}
                 onClick={() => void fetchPage(nextCursor, true)}
-                className="inline-flex items-center gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-fg hover:bg-surface-elevated disabled:opacity-50"
+                className="inline-flex min-h-9 items-center gap-2 rounded-[var(--radius-md)] border border-border-strong bg-surface px-4 py-2 text-sm font-medium text-fg hover:bg-surface-elevated disabled:opacity-50"
               >
                 {loadingMore && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                Load More
+                Load more
               </button>
             </div>
           )}
@@ -488,10 +590,10 @@ export function ProjectsDashboard() {
         title="Delete project?"
         description={
           deleteTarget
-            ? `Soft-delete "${deleteTarget.title}" and schedule its artifacts for cleanup. This removes it from the dashboard.`
+            ? `Remove "${deleteTarget.title}" and its files from your projects? This cannot be undone.`
             : ""
         }
-        confirmLabel="Delete Project"
+        confirmLabel="Delete project"
         destructive
         busy={deleting}
         onConfirm={() => void handleConfirmDelete()}

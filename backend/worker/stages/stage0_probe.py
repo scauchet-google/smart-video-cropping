@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
@@ -23,14 +24,21 @@ from scenedetect import (
 
 from app.core.config import Settings
 from app.models.contracts import (
+    ContactSheetSpec,
     MediaManifest,
     MediaProfile,
     NormalizedBox,
     ShotSegment,
+    ShotThumbnailTile,
     TargetAspect,
 )
 
 logger = logging.getLogger(__name__)
+
+CONTACT_SHEET_COLUMNS: int = 10
+CONTACT_SHEET_ROWS: int = 10
+CONTACT_SHEET_TILE_WIDTH: int = 160
+CONTACT_SHEET_TILE_HEIGHT: int = 90
 
 _STANDARD_FPS: tuple[tuple[int, int], ...] = (
     (24000, 1001),
@@ -866,6 +874,94 @@ def detect_shots(
     return shots
 
 
+def build_contact_sheets_from_midpoints_zip(
+    midpoints_zip_bytes: bytes,
+    shot_ids: list[str],
+    *,
+    columns: int = CONTACT_SHEET_COLUMNS,
+    rows: int = CONTACT_SHEET_ROWS,
+    tile_width: int = CONTACT_SHEET_TILE_WIDTH,
+    tile_height: int = CONTACT_SHEET_TILE_HEIGHT,
+    jpeg_quality: int = 82,
+) -> tuple[list[tuple[int, bytes]], dict[str, ShotThumbnailTile]]:
+    """Build fixed-grid JPEG contact sheets and per-shot tile maps from midpoints.zip bytes.
+
+    Each sheet canvas has fixed dimensions ``(columns * tile_width, rows * tile_height)``
+    (default 1600x900 for 10x10 tiles of 160x90) so client CSS grid math stays uniform.
+    Shots missing or unreadable in the archive are omitted from the returned tile mapping.
+    """
+    if columns < 1 or rows < 1:
+        raise ValueError("columns and rows must be >= 1.")
+    if tile_width <= 0 or tile_height <= 0:
+        raise ValueError("tile_width and tile_height must be > 0.")
+    if not midpoints_zip_bytes or not shot_ids:
+        return [], {}
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(midpoints_zip_bytes), mode="r")
+    except zipfile.BadZipFile:
+        logger.warning("Corrupt midpoints.zip archive; unable to build contact sheets.")
+        return [], {}
+
+    per_sheet = columns * rows
+    sheet_w = columns * tile_width
+    sheet_h = rows * tile_height
+    canvases: dict[int, np.ndarray[Any, Any]] = {}
+    tiles: dict[str, ShotThumbnailTile] = {}
+
+    with zf:
+        archive_names = set(zf.namelist())
+        for shot_id in shot_ids:
+            if shot_id in tiles:
+                continue
+            member_name = f"{shot_id}.jpg"
+            if member_name not in archive_names:
+                continue
+            try:
+                raw_bytes = zf.read(member_name)
+            except KeyError:
+                continue
+            if not raw_bytes:
+                continue
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None or frame.size == 0:
+                continue
+
+            resized = cv2.resize(frame, (tile_width, tile_height), interpolation=cv2.INTER_AREA)
+            slot = len(tiles)
+            sheet_idx = slot // per_sheet
+            in_sheet = slot % per_sheet
+            row = in_sheet // columns
+            col = in_sheet % columns
+
+            canvas = canvases.get(sheet_idx)
+            if canvas is None:
+                canvas = np.zeros((sheet_h, sheet_w, 3), dtype=np.uint8)
+                canvases[sheet_idx] = canvas
+
+            y0 = row * tile_height
+            x0 = col * tile_width
+            canvas[y0 : y0 + tile_height, x0 : x0 + tile_width] = resized
+            tiles[shot_id] = ShotThumbnailTile(sheet_index=sheet_idx, col=col, row=row)
+
+    encoded_sheets: list[tuple[int, bytes]] = []
+    for sheet_idx in sorted(canvases):
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            canvases[sheet_idx],
+            [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
+        )
+        if ok:
+            encoded_sheets.append((sheet_idx, encoded.tobytes()))
+
+    if len(encoded_sheets) != len(canvases):
+        valid_indices = {idx for idx, _ in encoded_sheets}
+        tiles = {sid: tile for sid, tile in tiles.items() if tile.sheet_index in valid_indices}
+
+    return encoded_sheets, tiles
+
+
 def run_stage0(
     input_path: Path,
     output_dir: Path | None = None,
@@ -888,10 +984,41 @@ def run_stage0(
         output_dir=output_dir,
     )
 
+    contact_sheets: list[ContactSheetSpec] = []
+    if output_dir is not None:
+        midpoints_path = output_dir / "midpoints.zip"
+        if midpoints_path.is_file():
+            sheets_bytes, tiles_by_shot = build_contact_sheets_from_midpoints_zip(
+                midpoints_path.read_bytes(),
+                [shot.shot_id for shot in shots],
+            )
+            gcs_prefix = f"gs://{effective_settings.artifacts_bucket}/artifacts/{job_id}"
+            for sheet_idx, jpeg_bytes in sheets_bytes:
+                sheet_name = f"contact_sheet_{sheet_idx}.jpg"
+                (output_dir / sheet_name).write_bytes(jpeg_bytes)
+                contact_sheets.append(
+                    ContactSheetSpec(
+                        sheet_index=sheet_idx,
+                        gcs_uri=f"{gcs_prefix}/{sheet_name}",
+                        columns=CONTACT_SHEET_COLUMNS,
+                        rows=CONTACT_SHEET_ROWS,
+                        tile_width=CONTACT_SHEET_TILE_WIDTH,
+                        tile_height=CONTACT_SHEET_TILE_HEIGHT,
+                    )
+                )
+            if tiles_by_shot:
+                shots = [
+                    shot.model_copy(update={"thumbnail_tile": tiles_by_shot[shot.shot_id]})
+                    if shot.shot_id in tiles_by_shot
+                    else shot
+                    for shot in shots
+                ]
+
     manifest = MediaManifest(
         job_id=job_id,
         media=profile,
         shots=shots,
+        contact_sheets=contact_sheets,
     )
 
     if output_dir is not None:
